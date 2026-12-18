@@ -17,22 +17,20 @@ type GraphQLErrorItem struct {
 }
 
 // GraphQLError is returned when Canvas responds to /api/graphql with one or more errors
-// (including HTTP 200 responses with partial data).
+// (including HTTP 200 or 4xx responses carrying a GraphQL error envelope).
+// Error() returns a fixed non-secret summary; callers may inspect Errors and Data explicitly.
 type GraphQLError struct {
-	Errors    []GraphQLErrorItem
-	Data      json.RawMessage
-	RequestID string
+	StatusCode int
+	Errors     []GraphQLErrorItem
+	Data       json.RawMessage
+	RequestID  string
 }
 
 func (e *GraphQLError) Error() string {
 	var b strings.Builder
-	b.WriteString("canvasauth: graphql error")
-	if len(e.Errors) > 0 && e.Errors[0].Message != "" {
-		b.WriteString(": ")
-		b.WriteString(sanitizeMessage(e.Errors[0].Message))
-		if len(e.Errors) > 1 {
-			fmt.Fprintf(&b, " (+%d more)", len(e.Errors)-1)
-		}
+	fmt.Fprintf(&b, "canvasauth: graphql returned %d error(s)", len(e.Errors))
+	if e.StatusCode != 0 && e.StatusCode != http.StatusOK {
+		fmt.Fprintf(&b, " (HTTP %d)", e.StatusCode)
 	}
 	if e.RequestID != "" {
 		fmt.Fprintf(&b, " (request_id=%s)", e.RequestID)
@@ -51,8 +49,9 @@ type graphqlEnvelope struct {
 }
 
 // GraphQLRaw executes a GraphQL operation against /api/graphql and returns the raw
-// response envelope ("data" and "errors"). If GraphQL errors are present (even on HTTP 200),
-// both the raw envelope and a *GraphQLError are returned.
+// response envelope ("data" and "errors"). If GraphQL errors are present (on HTTP 200
+// or on non-2xx responses carrying a GraphQL error envelope), both the raw envelope
+// and a *GraphQLError are returned.
 func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[string]any) (json.RawMessage, error) {
 	if strings.TrimSpace(query) == "" {
 		return nil, errors.New("canvasauth: graphql query is required")
@@ -65,13 +64,44 @@ func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[str
 		return nil, fmt.Errorf("canvasauth: encode graphql request: %w", err)
 	}
 
-	resp, err := c.DoRaw(ctx, http.MethodPost, "/api/graphql", nil, "application/json", bytes.NewReader(payload))
+	snap, err := c.acquireSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	fullURL, cleanPath, err := buildAPIURL(snap.BaseURL, "/api/graphql", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, snap, "application/json", bytes.NewReader(payload), false, true)
 	if err != nil {
 		return nil, err
 	}
 	reqID := requestIDFromHeader(resp.Header)
-	raw, readErr := c.readBoundedJSON(resp.Body)
+	statusCode := resp.StatusCode
+
+	readLimit := c.maxResponseBytes
+	if statusCode < 200 || statusCode >= 300 {
+		readLimit = min(c.maxResponseBytes, maxDiagnosticBodyBytes)
+	}
+	raw, readErr := readBoundedJSONWithLimit(resp.Body, readLimit)
 	_ = resp.Body.Close()
+
+	if statusCode < 200 || statusCode >= 300 {
+		// Check if non-2xx (e.g. HTTP 400) returned a structured GraphQL error envelope.
+		if readErr == nil && len(raw) > 0 {
+			var env graphqlEnvelope
+			if json.Unmarshal(raw, &env) == nil && len(env.Errors) > 0 {
+				return json.RawMessage(raw), &GraphQLError{
+					StatusCode: statusCode,
+					Errors:     env.Errors,
+					Data:       env.Data,
+					RequestID:  reqID,
+				}
+			}
+		}
+		return nil, newFixedAPIError(http.MethodPost, cleanPath, resp)
+	}
 	if readErr != nil {
 		return nil, readErr
 	}
@@ -82,17 +112,18 @@ func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[str
 	}
 	if len(env.Errors) > 0 {
 		return json.RawMessage(raw), &GraphQLError{
-			Errors:    env.Errors,
-			Data:      env.Data,
-			RequestID: reqID,
+			StatusCode: statusCode,
+			Errors:     env.Errors,
+			Data:       env.Data,
+			RequestID:  reqID,
 		}
 	}
 	return json.RawMessage(raw), nil
 }
 
 // GraphQL executes a GraphQL operation against /api/graphql and decodes the "data" field into dst.
-// When Canvas returns GraphQL errors (including HTTP 200 with partial data), dst is still populated
-// if "data" is non-null, and a *GraphQLError is returned.
+// When Canvas returns GraphQL errors (including partial data), dst is populated if "data" is non-null;
+// if decoding partial data also fails, both errors are joined so errors.As still matches *GraphQLError.
 func (c *Client) GraphQL(ctx context.Context, query string, variables map[string]any, dst any) error {
 	raw, gqlErr := c.GraphQLRaw(ctx, query, variables)
 	if raw == nil {
@@ -100,14 +131,19 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 	}
 	var env graphqlEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return fmt.Errorf("canvasauth: decode graphql envelope: %w", err)
+		decodeErr := fmt.Errorf("canvasauth: decode graphql envelope: %w", err)
+		if gqlErr != nil {
+			return errors.Join(gqlErr, decodeErr)
+		}
+		return decodeErr
 	}
 	if dst != nil && len(env.Data) > 0 && !bytes.Equal(bytes.TrimSpace(env.Data), []byte("null")) {
 		if err := json.Unmarshal(env.Data, dst); err != nil {
+			decodeErr := fmt.Errorf("canvasauth: decode graphql data: %w", err)
 			if gqlErr != nil {
-				return gqlErr
+				return errors.Join(gqlErr, decodeErr)
 			}
-			return fmt.Errorf("canvasauth: decode graphql data: %w", err)
+			return decodeErr
 		}
 	}
 	return gqlErr

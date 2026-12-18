@@ -16,8 +16,9 @@ import (
 const (
 	defaultPerPage          = 100
 	defaultMaxPages         = 500
-	defaultMaxJSONRespBytes = 16 << 20 // 16 MiB cap for JSON API responses
-	maxErrorMessageChars    = 256
+	defaultMaxJSONRespBytes = 16 << 20 // 16 MiB cap per JSON API response
+	defaultMaxTotalBytes    = 64 << 20 // 64 MiB cumulative cap across paginated reads
+	defaultMaxPaginateItems = 50_000   // cumulative item cap for Paginate[T]
 )
 
 // ClientConfig configures NewClient.
@@ -29,6 +30,8 @@ type ClientConfig struct {
 	PerPage           int
 	MaxPages          int
 	MaxResponseBytes  int64
+	MaxTotalBytes     int64
+	MaxPaginateItems  int
 	AllowInsecureHTTP bool // test-only opt-in; production callers should leave false
 }
 
@@ -41,6 +44,8 @@ type Client struct {
 	perPage          int
 	maxPages         int
 	maxResponseBytes int64
+	maxTotalBytes    int64
+	maxPaginateItems int
 	allowInsecure    bool
 }
 
@@ -85,6 +90,14 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if maxResp <= 0 {
 		maxResp = defaultMaxJSONRespBytes
 	}
+	maxTotal := cfg.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = defaultMaxTotalBytes
+	}
+	maxItems := cfg.MaxPaginateItems
+	if maxItems <= 0 {
+		maxItems = defaultMaxPaginateItems
+	}
 
 	return &Client{
 		tokens:           cfg.TokenSource,
@@ -94,6 +107,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		perPage:          perPage,
 		maxPages:         maxPages,
 		maxResponseBytes: maxResp,
+		maxTotalBytes:    maxTotal,
+		maxPaginateItems: maxItems,
 		allowInsecure:    cfg.AllowInsecureHTTP,
 	}, nil
 }
@@ -106,37 +121,22 @@ func (c *Client) String() string {
 // GoString redacts internal client fields for %#v formatting.
 func (c *Client) GoString() string { return c.String() }
 
-// acquireSnapshot atomically fetches (baseURL, accessToken) and validates against pinnedBaseURL.
-func (c *Client) acquireSnapshot(ctx context.Context) (tokenSnapshot, error) {
-	var snap tokenSnapshot
-	if rts, ok := c.tokens.(*RefreshingTokenSource); ok {
-		var err error
-		snap, err = rts.snapshot(ctx)
-		if err != nil {
-			return tokenSnapshot{}, err
-		}
-	} else {
-		base, err := c.tokens.BaseURL(ctx)
-		if err != nil {
-			return tokenSnapshot{}, err
-		}
-		tok, err := c.tokens.Token(ctx)
-		if err != nil {
-			return tokenSnapshot{}, err
-		}
-		snap = tokenSnapshot{baseURL: base, accessToken: tok}
-	}
-
-	norm, err := normalizeOrigin(snap.baseURL, c.allowInsecure)
+// acquireSnapshot atomically obtains (BaseURL, AccessToken) from TokenSource and validates pinnedBaseURL.
+func (c *Client) acquireSnapshot(ctx context.Context) (AuthSnapshot, error) {
+	snap, err := c.tokens.Snapshot(ctx)
 	if err != nil {
-		return tokenSnapshot{}, fmt.Errorf("canvasauth: invalid session base URL: %w", err)
+		return AuthSnapshot{}, err
 	}
-	snap.baseURL = norm
-	if c.pinnedBaseURL != "" && snap.baseURL != c.pinnedBaseURL {
-		return tokenSnapshot{}, errors.New("canvasauth: session origin does not match client BaseURL")
+	norm, err := normalizeOrigin(snap.BaseURL, c.allowInsecure)
+	if err != nil {
+		return AuthSnapshot{}, fmt.Errorf("canvasauth: invalid session base URL: %w", err)
 	}
-	if snap.accessToken == "" {
-		return tokenSnapshot{}, ErrNotLoggedIn
+	snap.BaseURL = norm
+	if c.pinnedBaseURL != "" && snap.BaseURL != c.pinnedBaseURL {
+		return AuthSnapshot{}, errors.New("canvasauth: session origin does not match client BaseURL")
+	}
+	if snap.AccessToken == "" {
+		return AuthSnapshot{}, ErrNotLoggedIn
 	}
 	return snap, nil
 }
@@ -158,13 +158,13 @@ func (c *Client) DoRaw(ctx context.Context, method, path string, query url.Value
 	if err != nil {
 		return nil, err
 	}
-	fullURL, cleanPath, err := buildAPIURL(snap.baseURL, path, query)
+	fullURL, cleanPath, err := buildAPIURL(snap.BaseURL, path, query)
 	if err != nil {
 		return nil, err
 	}
 
 	canRetry401 := (method == http.MethodGet || method == http.MethodHead) && body == nil
-	return c.doCanvasURL(ctx, method, fullURL, cleanPath, snap, contentType, body, canRetry401)
+	return c.doCanvasURL(ctx, method, fullURL, cleanPath, snap, contentType, body, canRetry401, false)
 }
 
 func (c *Client) doCanvasURL(
@@ -172,12 +172,13 @@ func (c *Client) doCanvasURL(
 	method string,
 	fullURL string,
 	cleanPath string,
-	snap tokenSnapshot,
+	snap AuthSnapshot,
 	contentType string,
 	body io.Reader,
 	canRetry401 bool,
+	returnNon2xx bool,
 ) (*http.Response, error) {
-	token := snap.accessToken
+	token := snap.AccessToken
 
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
@@ -200,20 +201,18 @@ func (c *Client) doCanvasURL(
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
 			_ = resp.Body.Close()
 
-			newTok, refreshErr := c.tokens.RefreshAfter401(ctx, token)
+			newSnap, refreshErr := c.tokens.RefreshSnapshotAfter401(ctx, token)
 			if refreshErr != nil {
 				return nil, refreshErr
 			}
-			// Re-verify origin has not swapped to a different tenant during refresh.
-			recheckOrigin, err := c.tokens.BaseURL(ctx)
-			if err != nil {
-				return nil, err
-			}
-			recheckNorm, err := normalizeOrigin(recheckOrigin, c.allowInsecure)
-			if err != nil || recheckNorm != snap.baseURL {
+			newOrigin, err := normalizeOrigin(newSnap.BaseURL, c.allowInsecure)
+			if err != nil || newOrigin != snap.BaseURL {
 				return nil, errors.New("canvasauth: session origin changed during token refresh")
 			}
-			token = newTok
+			if newSnap.AccessToken == "" {
+				return nil, ErrNotLoggedIn
+			}
+			token = newSnap.AccessToken
 			continue
 		}
 
@@ -239,8 +238,9 @@ func (c *Client) doCanvasURL(
 			}
 		}
 
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			apiErr := parseCanvasAPIError(method, cleanPath, resp)
+		if !returnNon2xx && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			apiErr := newFixedAPIError(method, cleanPath, resp)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
 			_ = resp.Body.Close()
 			return nil, apiErr
 		}
@@ -289,12 +289,6 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	if len(raw) == 0 {
 		return nil
 	}
-	if rawDst, ok := dst.(*json.RawMessage); ok {
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		*rawDst = cp
-		return nil
-	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return fmt.Errorf("canvasauth: decode JSON response: %w", err)
 	}
@@ -307,12 +301,16 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, dst
 }
 
 func (c *Client) readBoundedJSON(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, c.maxResponseBytes+1))
+	return readBoundedJSONWithLimit(r, c.maxResponseBytes)
+}
+
+func readBoundedJSONWithLimit(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("canvasauth: read response body: %w", sanitizeTransportErr(err))
 	}
-	if int64(len(data)) > c.maxResponseBytes {
-		return nil, fmt.Errorf("canvasauth: response exceeds %d byte limit", c.maxResponseBytes)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("canvasauth: response exceeds %d byte limit", limit)
 	}
 	return stripCanvasJSONPrefix(data), nil
 }
@@ -342,7 +340,34 @@ func validateRelativePath(path string) error {
 	if err != nil || u.IsAbs() || u.Host != "" || u.User != nil || u.Fragment != "" {
 		return errors.New("canvasauth: path must be a relative path without host or fragment")
 	}
+	if hasUnsafePathSegments(u.EscapedPath()) {
+		return errors.New("canvasauth: path contains unsafe traversal segments")
+	}
 	return nil
+}
+
+// hasUnsafePathSegments rejects raw or percent-encoded ".", "..", or embedded slash/backslash
+// path segments that upstream proxies could normalize outside the intended API prefix.
+func hasUnsafePathSegments(escapedPath string) bool {
+	if strings.Contains(escapedPath, "\\") {
+		return true
+	}
+	for _, seg := range strings.Split(escapedPath, "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			return true
+		}
+		decoded, err := url.PathUnescape(seg)
+		if err != nil {
+			return true
+		}
+		if decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "/\\") {
+			return true
+		}
+	}
+	return false
 }
 
 func buildAPIURL(baseURL, relPath string, extraQuery url.Values) (fullURL, cleanPath string, err error) {
@@ -380,56 +405,16 @@ func looksLikeLoginRedirect(loc string) bool {
 		strings.Contains(h, "duosecurity")
 }
 
-func parseCanvasAPIError(method, cleanPath string, resp *http.Response) *APIError {
-	apiErr := &APIError{
+// newFixedAPIError constructs a sanitized APIError using only standard HTTP status text
+// and a validated request ID so upstream response bodies cannot echo tokens or secrets into logs.
+func newFixedAPIError(method, cleanPath string, resp *http.Response) *APIError {
+	return &APIError{
 		Method:    method,
 		Path:      cleanPath,
 		Status:    resp.StatusCode,
 		RequestID: requestIDFromHeader(resp.Header),
+		Message:   http.StatusText(resp.StatusCode),
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
-	if err != nil || len(data) == 0 {
-		return apiErr
-	}
-	cleaned := stripCanvasJSONPrefix(data)
-	var envelope struct {
-		Message string `json:"message"`
-		Status  string `json:"status"`
-		Errors  []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	if err := json.Unmarshal(cleaned, &envelope); err == nil {
-		msg := envelope.Message
-		if msg == "" && len(envelope.Errors) > 0 {
-			msg = envelope.Errors[0].Message
-		}
-		if msg == "" {
-			msg = envelope.Status
-		}
-		apiErr.Message = sanitizeMessage(msg)
-	}
-	return apiErr
-}
-
-func sanitizeMessage(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(min(len(s), maxErrorMessageChars))
-	for _, r := range s {
-		if b.Len() >= maxErrorMessageChars {
-			break
-		}
-		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	return strings.TrimSpace(b.String())
 }
 
 func cloneQuery(q url.Values) url.Values {

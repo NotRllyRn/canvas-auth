@@ -297,8 +297,8 @@ func (c *Client) GetPage(ctx context.Context, courseID int64, slugOrID string) (
 		return Page{}, errors.New("canvasauth: courseID must be positive")
 	}
 	slugOrID = strings.TrimSpace(slugOrID)
-	if slugOrID == "" {
-		return Page{}, errors.New("canvasauth: page slug or ID is required")
+	if err := validatePathSegment(slugOrID, "page slug or ID"); err != nil {
+		return Page{}, err
 	}
 	var p Page
 	path := fmt.Sprintf("/api/v1/courses/%d/pages/%s", courseID, url.PathEscape(slugOrID))
@@ -340,10 +340,26 @@ func (c *Client) GetSubmission(ctx context.Context, courseID, assignmentID int64
 	if userID == "" {
 		userID = "self"
 	}
+	if err := validatePathSegment(userID, "userID"); err != nil {
+		return Submission{}, err
+	}
 	var s Submission
 	path := fmt.Sprintf("/api/v1/courses/%d/assignments/%d/submissions/%s", courseID, assignmentID, url.PathEscape(userID))
 	if err := c.GetJSON(ctx, path, nil, &s); err != nil {
 		return Submission{}, err
 	}
 	return s, nil
+}
+
+func validatePathSegment(seg, label string) error {
+	if seg == "" {
+		return fmt.Errorf("canvasauth: %s is required", label)
+	}
+	if seg == "." || seg == ".." || strings.ContainsAny(seg, "/\\") {
+		return fmt.Errorf("canvasauth: %s contains unsafe path characters", label)
+	}
+	if decoded, err := url.PathUnescape(seg); err != nil || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "/\\") {
+		return fmt.Errorf("canvasauth: %s contains unsafe encoded path characters", label)
+	}
+	return nil
 }

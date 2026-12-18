@@ -132,8 +132,27 @@ func requestIDFromHeader(h http.Header) string {
 	if h == nil {
 		return ""
 	}
-	if v := h.Get("X-Request-Context-Id"); v != "" {
-		return v
+	v := h.Get("X-Request-Context-Id")
+	if v == "" {
+		v = h.Get("X-Request-Id")
 	}
-	return h.Get("X-Request-Id")
+	return sanitizeRequestID(v)
+}
+
+func sanitizeRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':'
+		if !ok {
+			return ""
+		}
+	}
+	return s
 }

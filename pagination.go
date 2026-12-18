@@ -8,12 +8,14 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
 // Pages returns an iterator yielding each raw JSON page from a paginated Canvas GET endpoint.
 // It follows RFC 5988 / RFC 8288 Link: <url>; rel="next" headers while enforcing exact
-// same-origin confinement, cycle detection, and Client.maxPages.
+// same-origin confinement, path traversal checks, canonicalized cycle detection,
+// Client.maxPages, and Client.maxTotalBytes.
 func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.Seq2[json.RawMessage, error] {
 	return func(yield func(json.RawMessage, error) bool) {
 		if err := validateRelativePath(path); err != nil {
@@ -31,55 +33,65 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 			yield(nil, err)
 			return
 		}
-		baseU, err := parseAbsoluteURL(snap.baseURL, c.allowInsecure)
+		baseU, err := parseAbsoluteURL(snap.BaseURL, c.allowInsecure)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 
-		nextURL, cleanPath, err := buildAPIURL(snap.baseURL, path, q)
+		nextURL, cleanPath, err := buildAPIURL(snap.BaseURL, path, q)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		curU, err := parseAbsoluteURL(nextURL, c.allowInsecure)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 
 		visited := make(map[string]struct{}, 8)
+		var totalBytes int64
+
 		for pageNum := 0; pageNum < c.maxPages; pageNum++ {
-			if _, seen := visited[nextURL]; seen {
+			visitKey := canonicalURLKey(curU)
+			if _, seen := visited[visitKey]; seen {
 				yield(nil, errors.New("canvasauth: pagination cycle detected"))
 				return
 			}
-			visited[nextURL] = struct{}{}
+			visited[visitKey] = struct{}{}
 
 			// Refresh token snapshot on subsequent pages so long-running paginations don't
-			// expire mid-stream, while requiring the same tenant origin.
+			// expire mid-stream, while requiring the exact same tenant origin.
 			if pageNum > 0 {
 				freshSnap, snapErr := c.acquireSnapshot(ctx)
 				if snapErr != nil {
 					yield(nil, snapErr)
 					return
 				}
-				if freshSnap.baseURL != snap.baseURL {
+				if freshSnap.BaseURL != snap.BaseURL {
 					yield(nil, errors.New("canvasauth: session origin changed during pagination"))
 					return
 				}
 				snap = freshSnap
 			}
 
-			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, cleanPath, snap, "", nil, true)
+			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, cleanPath, snap, "", nil, true, false)
 			if err != nil {
 				yield(nil, err)
 				return
 			}
-			raw, readErr := c.readBoundedJSON(resp.Body)
+			remaining := c.maxTotalBytes - totalBytes
+			pageLimit := min(c.maxResponseBytes, remaining)
+			raw, readErr := readBoundedJSONWithLimit(resp.Body, pageLimit)
 			linkHeaders := append([]string(nil), resp.Header.Values("Link")...)
-			reqURL := resp.Request.URL
 			_ = resp.Body.Close()
 
 			if readErr != nil {
 				yield(nil, readErr)
 				return
 			}
+			totalBytes += int64(len(raw))
 
 			if !yield(json.RawMessage(raw), nil) {
 				return
@@ -94,11 +106,12 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 				return
 			}
 
-			resolved, err := resolveSafeNextLink(reqURL, baseU, nextRaw, c.allowInsecure)
+			resolved, err := resolveSafeNextLink(curU, baseU, nextRaw, c.allowInsecure)
 			if err != nil {
 				yield(nil, err)
 				return
 			}
+			curU = resolved
 			nextURL = resolved.String()
 			cleanPath = resolved.Path
 		}
@@ -108,7 +121,7 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 }
 
 // Paginate fetches all pages from a paginated Canvas GET endpoint returning JSON arrays
-// and unmarshals all elements into a flat slice of T.
+// and unmarshals all elements into a flat slice of T, bounded by Client.maxTotalBytes and Client.maxPaginateItems.
 func Paginate[T any](ctx context.Context, c *Client, path string, query url.Values) ([]T, error) {
 	if c == nil {
 		return nil, errors.New("canvasauth: nil client")
@@ -121,6 +134,9 @@ func Paginate[T any](ctx context.Context, c *Client, path string, query url.Valu
 		var items []T
 		if err := json.Unmarshal(page, &items); err != nil {
 			return nil, fmt.Errorf("canvasauth: decode paginated page: %w", err)
+		}
+		if len(all)+len(items) > c.maxPaginateItems {
+			return nil, fmt.Errorf("canvasauth: pagination exceeded max item limit (%d)", c.maxPaginateItems)
 		}
 		all = append(all, items...)
 	}
@@ -135,8 +151,48 @@ func pathHasQueryParam(relPath, key string) bool {
 	return u.Query().Has(key)
 }
 
+// canonicalURLKey builds a normalized key for cycle detection so reordered query parameters
+// pointing to the same page are detected as a cycle without altering the URL sent to Canvas.
+func canonicalURLKey(u *url.URL) string {
+	scheme := asciiLower(u.Scheme)
+	host := normalizeHostPort(scheme, u.Host)
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return scheme + "://" + host + u.EscapedPath() + "?" + u.RawQuery
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	b.WriteString(scheme)
+	b.WriteString("://")
+	b.WriteString(host)
+	b.WriteString(u.EscapedPath())
+	if len(keys) > 0 {
+		b.WriteByte('?')
+		first := true
+		for _, k := range keys {
+			vals := append([]string(nil), q[k]...)
+			slices.Sort(vals)
+			for _, v := range vals {
+				if !first {
+					b.WriteByte('&')
+				}
+				first = false
+				b.WriteString(url.QueryEscape(k))
+				b.WriteByte('=')
+				b.WriteString(url.QueryEscape(v))
+			}
+		}
+	}
+	return b.String()
+}
+
 // resolveSafeNextLink resolves a Link rel="next" target against currentURL and enforces
-// exact same-origin confinement, HTTPS (unless test allowInsecure), ASCII host, and /api/ prefix.
+// exact same-origin confinement, HTTPS (unless test allowInsecure), ASCII host, /api/ prefix,
+// and rejection of raw or percent-encoded dot-segment traversals.
 func resolveSafeNextLink(currentURL, baseU *url.URL, nextRaw string, allowInsecure bool) (*url.URL, error) {
 	if currentURL == nil || baseU == nil {
 		return nil, errors.New("canvasauth: missing base URL for pagination")
@@ -163,14 +219,18 @@ func resolveSafeNextLink(currentURL, baseU *url.URL, nextRaw string, allowInsecu
 	if !sameOriginURL(resolved, baseU) {
 		return nil, errors.New("canvasauth: cross-origin pagination Link rejected")
 	}
+	if hasUnsafePathSegments(resolved.EscapedPath()) {
+		return nil, errors.New("canvasauth: pagination Link with unsafe path traversal rejected")
+	}
 	if !strings.HasPrefix(resolved.Path, "/api/") {
 		return nil, errors.New("canvasauth: pagination Link outside /api/ path rejected")
 	}
 	return resolved, nil
 }
 
-// parseNextLink parses RFC 5988 / RFC 8288 Link headers without splitting on commas inside
+// parseNextLink parses RFC 8288 Link headers without splitting on commas inside
 // angle-bracketed URIs (<...>) or quoted parameter values ("...").
+// Entries specifying an anchor parameter are ignored, and only the first rel parameter per entry applies.
 func parseNextLink(headers []string) (nextURL string, found bool, err error) {
 	for _, h := range headers {
 		entries, parseErr := splitLinkHeader(h)
@@ -260,19 +320,30 @@ func parseLinkEntry(entry string) (target string, rels []string, ok bool) {
 	}
 
 	params := splitSemicolonParams(rest)
+	seenRel := false
 	for _, p := range params {
 		k, v, hasEq := strings.Cut(p, "=")
 		if !hasEq {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(k), "rel") {
+		key := strings.TrimSpace(k)
+		if strings.EqualFold(key, "anchor") {
+			// RFC 8288 §3.2: ignore entries with an unsupported anchor context.
+			return "", nil, false
+		}
+		if !strings.EqualFold(key, "rel") {
 			continue
 		}
+		if seenRel {
+			// RFC 8288 §3.3: only the first rel parameter applies.
+			continue
+		}
+		seenRel = true
 		v = strings.TrimSpace(v)
 		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 			v = v[1 : len(v)-1]
 		}
-		rels = append(rels, strings.Fields(v)...)
+		rels = strings.Fields(v)
 	}
 	return target, rels, true
 }
