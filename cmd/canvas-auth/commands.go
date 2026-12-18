@@ -21,23 +21,30 @@ import (
 	canvasauth "github.com/NotRllyRn/canvas-auth"
 )
 
-const maxCLIInputBytes = 10 << 20 // 10 MiB cap for @file and stdin flags
+const (
+	maxCLIInputBytes = 10 << 20 // 10 MiB cap for @file and stdin flags
+	maxSecretBytes   = 64 << 10 // 64 KiB cap for --client-secret-file
+)
 
 func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
-	var domain, purpose, callbackURL, rawCode string
-	var clientID, clientSecret, redirectURI, scope string
+	var domain, purpose, callbackURL, expectedState, rawCode string
+	var clientID, clientSecretEnv, clientSecretFile, redirectURI, scope string
+	var printURLOnly bool
 	fs.StringVar(&domain, "domain", "", "Canvas institution domain (e.g. canvas.example.edu)")
 	fs.StringVar(&purpose, "purpose", canvasauth.DefaultPurpose, "token purpose shown in Canvas settings")
-	fs.StringVar(&callbackURL, "callback", "", "full callback URL (optional; otherwise read from stdin)")
+	fs.BoolVar(&printURLOnly, "print-url", false, "print auth URL and state JSON without prompting (for two-step login)")
+	fs.StringVar(&expectedState, "state", "", "expected OAuth state from a prior --print-url invocation")
+	fs.StringVar(&callbackURL, "callback", "", "full callback URL (requires --state from --print-url)")
 	fs.StringVar(&rawCode, "raw-code", "", "raw authorization code (skips callback state check)")
 	fs.StringVar(&clientID, "client-id", "", "optional custom OAuth client_id (skips mobile_verify)")
-	fs.StringVar(&clientSecret, "client-secret", "", "optional custom OAuth client_secret")
+	fs.StringVar(&clientSecretEnv, "client-secret-env", "", "env var name holding custom OAuth client_secret")
+	fs.StringVar(&clientSecretFile, "client-secret-file", "", "0600 file path holding custom OAuth client_secret")
 	fs.StringVar(&redirectURI, "redirect-uri", "", "optional custom OAuth redirect_uri")
 	fs.StringVar(&scope, "scope", "", "optional OAuth scope")
 
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
@@ -53,16 +60,46 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	if strings.TrimSpace(domain) == "" {
 		return usageError{msg: "login requires --domain <canvas.example.edu>"}
 	}
+	if printURLOnly && (callbackURL != "" || rawCode != "" || expectedState != "") {
+		return usageError{msg: "--print-url cannot be combined with --callback, --state, or --raw-code"}
+	}
 	if callbackURL != "" && rawCode != "" {
 		return usageError{msg: "cannot pass both --callback and --raw-code"}
 	}
-	if clientID == "" && (clientSecret != "" || redirectURI != "" || scope != "") {
-		return usageError{msg: "--client-secret, --redirect-uri, and --scope require --client-id"}
+	if rawCode != "" && expectedState != "" {
+		return usageError{msg: "cannot pass both --raw-code and --state"}
+	}
+	if callbackURL != "" && strings.TrimSpace(expectedState) == "" {
+		return usageError{msg: "--callback requires --state from a prior login --print-url"}
+	}
+	if clientSecretEnv != "" && clientSecretFile != "" {
+		return usageError{msg: "cannot pass both --client-secret-env and --client-secret-file"}
+	}
+	if clientID == "" && (clientSecretEnv != "" || clientSecretFile != "" || redirectURI != "" || scope != "") {
+		return usageError{msg: "--client-secret-env, --client-secret-file, --redirect-uri, and --scope require --client-id"}
 	}
 
-	store, storePath, err := a.openFileStoreForLogin(g)
-	if err != nil {
-		return err
+	var clientSecret string
+	if clientSecretEnv != "" {
+		clientSecret = strings.TrimSpace(a.getenv(clientSecretEnv))
+		if clientSecret == "" {
+			return usageError{msg: fmt.Sprintf("env var %q for --client-secret-env is unset or empty", clientSecretEnv)}
+		}
+	} else if clientSecretFile != "" {
+		sec, secErr := readPrivateSecretFile(clientSecretFile)
+		if secErr != nil {
+			return secErr
+		}
+		clientSecret = sec
+	}
+
+	var store *canvasauth.FileStore
+	var storePath string
+	if !printURLOnly {
+		store, storePath, err = a.openFileStoreForLogin(g)
+		if err != nil {
+			return err
+		}
 	}
 
 	oauth := a.newOAuth()
@@ -86,6 +123,21 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Enforce --base-url pin BEFORE printing auth URL or sending any OAuth code exchange.
+	if err := verifyPinnedOrigin(g.baseURL, login.BaseURL); err != nil {
+		return err
+	}
+	if strings.TrimSpace(expectedState) != "" {
+		login.State = strings.TrimSpace(expectedState)
+	}
+
+	if printURLOnly {
+		return a.writeJSON(map[string]any{
+			"base_url": login.BaseURL,
+			"auth_url": login.URL(),
+			"state":    login.State,
+		})
+	}
 
 	var sess canvasauth.Session
 	switch {
@@ -94,15 +146,16 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	case callbackURL != "":
 		sess, err = login.Complete(ctx, callbackURL)
 	default:
-		fmt.Fprintln(a.stderr, "Open this URL in any browser and sign in:")
-		fmt.Fprintln(a.stderr, "")
-		fmt.Fprintln(a.stderr, "  "+login.URL())
-		fmt.Fprintln(a.stderr, "")
-		fmt.Fprintln(a.stderr, "After signing in, your browser will land on a 404 callback page containing ?code=...")
+		if strings.TrimSpace(expectedState) == "" {
+			fmt.Fprintln(a.stderr, "Open this URL in any browser and sign in:")
+			fmt.Fprintln(a.stderr, "")
+			fmt.Fprintln(a.stderr, "  "+login.URL())
+			fmt.Fprintln(a.stderr, "")
+			fmt.Fprintln(a.stderr, "After signing in, your browser will land on a 404 callback page containing ?code=...")
+		}
 		fmt.Fprint(a.stderr, "Paste the full final callback URL and press Enter: ")
-		reader := bufio.NewReader(a.stdin)
-		line, readErr := reader.ReadString('\n')
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
+		line, readErr := readLineWithContext(ctx, a.stdin)
+		if readErr != nil {
 			return readErr
 		}
 		line = strings.TrimSpace(line)
@@ -140,7 +193,7 @@ func (a *app) cmdStatus(ctx context.Context, g globalOpts, args []string) error 
 	fs.SetOutput(a.stderr)
 	var verify bool
 	fs.BoolVar(&verify, "verify", false, "verify credentials live against /api/v1/users/self")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
@@ -156,9 +209,6 @@ func (a *app) cmdStatus(ctx context.Context, g globalOpts, args []string) error 
 	if err != nil {
 		return err
 	}
-	if err := verifyPinnedOrigin(g.baseURL, sess.BaseURL); err != nil {
-		return err
-	}
 
 	var verifiedUser *canvasauth.User
 	if verify {
@@ -167,7 +217,6 @@ func (a *app) cmdStatus(ctx context.Context, g globalOpts, args []string) error 
 			return err
 		}
 		verifiedUser = &u
-		// Reload after WhoAmI so expiry/access_valid reflect any refresh that just occurred.
 		if refreshed, reloadErr := store.Load(ctx); reloadErr == nil {
 			sess = refreshed
 		}
@@ -194,29 +243,33 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	fs := flag.NewFlagSet("bundle", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	var outPath string
-	var unsafeStdout bool
+	var unsafeStdout, force bool
 	fs.StringVar(&outPath, "out", "", "write bundle atomically to a 0600 file")
+	fs.BoolVar(&force, "force", false, "overwrite existing --out file")
 	fs.BoolVar(&unsafeStdout, "unsafe-stdout", false, "allow printing secret bundle to an interactive terminal")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
 		return usageError{msg: "bundle takes no positional arguments"}
 	}
+	if outPath == "" && force {
+		return usageError{msg: "--force requires --out"}
+	}
 	if outPath == "" && a.stdoutIsTTY && !unsafeStdout {
 		return usageError{msg: "refusing to print secret bundle to a terminal; pipe stdout, use --out PATH, or pass --unsafe-stdout"}
 	}
 
-	store, _, err := a.openStore(g)
+	store, source, storeFilePath, err := a.openStore(g)
 	if err != nil {
 		return err
+	}
+	if outPath != "" && source == "file" && isSamePathOrFile(outPath, storeFilePath) {
+		return usageError{msg: "refusing to overwrite active credentials store file with bundle export"}
 	}
 	sess, err := store.Load(ctx)
 	if err != nil {
-		return err
-	}
-	if err := verifyPinnedOrigin(g.baseURL, sess.BaseURL); err != nil {
 		return err
 	}
 	encoded, err := canvasauth.EncodeBundle(sess)
@@ -225,7 +278,7 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	}
 
 	if outPath != "" {
-		return writeFileAtomic(outPath, 0o600, func(w io.Writer) error {
+		return writeFileAtomic(outPath, true, force, func(w io.Writer) error {
 			_, err := io.WriteString(w, encoded+"\n")
 			return err
 		})
@@ -240,7 +293,7 @@ func (a *app) cmdToken(ctx context.Context, g globalOpts, args []string) error {
 	var forceRefresh, unsafeStdout bool
 	fs.BoolVar(&forceRefresh, "refresh", false, "force token refresh before printing")
 	fs.BoolVar(&unsafeStdout, "unsafe-stdout", false, "allow printing bearer token to an interactive terminal")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
@@ -261,9 +314,6 @@ func (a *app) cmdToken(ctx context.Context, g globalOpts, args []string) error {
 		if loadErr != nil {
 			return loadErr
 		}
-		if err := verifyPinnedOrigin(g.baseURL, sess.BaseURL); err != nil {
-			return err
-		}
 		snap, err = ts.RefreshSnapshotAfter401(ctx, sess.Token.AccessToken)
 	} else {
 		snap, err = ts.Snapshot(ctx)
@@ -281,7 +331,7 @@ func (a *app) cmdToken(ctx context.Context, g globalOpts, args []string) error {
 func (a *app) cmdWhoAmI(ctx context.Context, g globalOpts, args []string) error {
 	fs := flag.NewFlagSet("whoami", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
@@ -318,7 +368,7 @@ func (a *app) cmdAPI(ctx context.Context, g globalOpts, args []string) error {
 	fs.Var(&forms, "form", "form field key=value (repeatable)")
 	fs.StringVar(&jsonArg, "json", "", "JSON body string, @filepath, or @- for stdin")
 	fs.BoolVar(&paginateAll, "all", false, "follow pagination and emit one JSON item per line (NDJSON)")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
@@ -357,11 +407,10 @@ func (a *app) cmdAPI(ctx context.Context, g globalOpts, args []string) error {
 		var compact bytes.Buffer
 		writeLine := func(raw []byte) error {
 			compact.Reset()
-			if err := json.Compact(&compact, raw); err == nil {
-				_, err = fmt.Fprintln(a.stdout, compact.String())
-				return err
+			if err := json.Compact(&compact, raw); err != nil {
+				return errors.New("paginated response body is not valid JSON")
 			}
-			_, err := fmt.Fprintln(a.stdout, string(bytes.TrimSpace(raw)))
+			_, err := fmt.Fprintln(a.stdout, compact.String())
 			return err
 		}
 		for page, pageErr := range client.Pages(ctx, path, q) {
@@ -386,7 +435,7 @@ func (a *app) cmdAPI(ctx context.Context, g globalOpts, args []string) error {
 
 	var reqBody any
 	if jsonArg != "" {
-		raw, err := a.readStringOrFile(jsonArg)
+		raw, err := a.readStringOrFile(ctx, jsonArg)
 		if err != nil {
 			return err
 		}
@@ -424,7 +473,7 @@ func (a *app) cmdGraphQL(ctx context.Context, g globalOpts, args []string) error
 	var queryArg, varsArg string
 	fs.StringVar(&queryArg, "query", "", "GraphQL query string, @filepath, or @- for stdin")
 	fs.StringVar(&varsArg, "vars", "", "JSON variables string, @filepath, or @- for stdin")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
@@ -440,18 +489,24 @@ func (a *app) cmdGraphQL(ctx context.Context, g globalOpts, args []string) error
 	if queryArg == "@-" && varsArg == "@-" {
 		return usageError{msg: "cannot read both --query and --vars from stdin (@-)"}
 	}
-	query, err := a.readStringOrFile(queryArg)
+	query, err := a.readStringOrFile(ctx, queryArg)
 	if err != nil {
 		return err
 	}
 	var vars map[string]any
 	if varsArg != "" {
-		rawVars, err := a.readStringOrFile(varsArg)
+		rawVars, err := a.readStringOrFile(ctx, varsArg)
 		if err != nil {
 			return err
 		}
-		if err := json.Unmarshal([]byte(rawVars), &vars); err != nil {
+		dec := json.NewDecoder(strings.NewReader(rawVars))
+		dec.UseNumber()
+		if err := dec.Decode(&vars); err != nil {
 			return usageError{msg: "--vars must be a valid JSON object"}
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return usageError{msg: "--vars must contain a single JSON object"}
 		}
 	}
 
@@ -482,7 +537,7 @@ func (a *app) cmdCourses(ctx context.Context, g globalOpts, args []string) error
 	var includes stringSliceFlag
 	fs.StringVar(&state, "state", "active", "enrollment_state filter (active, completed, or empty for all)")
 	fs.Var(&includes, "include", "include[] fields (repeatable)")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
@@ -513,14 +568,17 @@ func (a *app) cmdAssignments(ctx context.Context, g globalOpts, args []string) e
 	fs.StringVar(&bucket, "bucket", "", "assignment bucket filter (upcoming, undated, overdue, future)")
 	fs.StringVar(&orderBy, "order-by", "", "order_by field (due_at, position, name)")
 	fs.Var(&includes, "include", "include[] fields (repeatable)")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, setFlags, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
 		return usageError{msg: "assignments takes no positional arguments"}
 	}
-	courseID = a.resolveCourseID(courseID)
+	courseID, err = a.resolveCourseID(courseID, setFlags["course"])
+	if err != nil {
+		return err
+	}
 	if courseID <= 0 {
 		return usageError{msg: "assignments requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
@@ -546,14 +604,17 @@ func (a *app) cmdModules(ctx context.Context, g globalOpts, args []string) error
 	var includeItems bool
 	fs.Int64Var(&courseID, "course", 0, "Canvas course ID")
 	fs.BoolVar(&includeItems, "items", true, "include module items")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, setFlags, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
 		return usageError{msg: "modules takes no positional arguments"}
 	}
-	courseID = a.resolveCourseID(courseID)
+	courseID, err = a.resolveCourseID(courseID, setFlags["course"])
+	if err != nil {
+		return err
+	}
 	if courseID <= 0 {
 		return usageError{msg: "modules requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
@@ -576,14 +637,17 @@ func (a *app) cmdFiles(ctx context.Context, g globalOpts, args []string) error {
 	fs.Int64Var(&courseID, "course", 0, "Canvas course ID")
 	fs.StringVar(&search, "search", "", "search_term filter")
 	fs.StringVar(&sortBy, "sort", "", "sort field")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, setFlags, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
 		return usageError{msg: "files takes no positional arguments"}
 	}
-	courseID = a.resolveCourseID(courseID)
+	courseID, err = a.resolveCourseID(courseID, setFlags["course"])
+	if err != nil {
+		return err
+	}
 	if courseID <= 0 {
 		return usageError{msg: "files requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
@@ -606,17 +670,22 @@ func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) erro
 	fs.SetOutput(a.stderr)
 	var fileID int64
 	var outPath, outDir string
+	var force bool
 	fs.Int64Var(&fileID, "file", 0, "Canvas file ID")
 	fs.StringVar(&outPath, "out", "", "exact output file path (written atomically)")
 	fs.StringVar(&outDir, "dir", "", "output directory (filename derived safely from Canvas metadata)")
-	pos, err := parseSubcommandFlags(fs, args)
+	fs.BoolVar(&force, "force", false, "overwrite existing output file")
+	pos, setFlags, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) > 1 || (fileID != 0 && len(pos) > 0) {
-		return usageError{msg: "usage: download <file-id> --out <path> | --dir <dir>"}
+	if setFlags["file"] && fileID <= 0 {
+		return usageError{msg: "--file must be a positive Canvas file ID"}
 	}
-	if fileID == 0 && len(pos) == 1 {
+	if len(pos) > 1 || (setFlags["file"] && len(pos) > 0) {
+		return usageError{msg: "usage: download <file-id> --out <path> | --dir <dir> [--force]"}
+	}
+	if !setFlags["file"] && len(pos) == 1 {
 		parsed, err := strconv.ParseInt(pos[0], 10, 64)
 		if err != nil || parsed <= 0 {
 			return usageError{msg: "download requires a positive Canvas file ID"}
@@ -637,6 +706,9 @@ func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) erro
 
 	destPath := outPath
 	if outDir != "" {
+		if err := rejectSymlinksInPath(outDir, true); err != nil {
+			return err
+		}
 		meta, err := client.GetFile(ctx, fileID)
 		if err != nil {
 			return err
@@ -653,7 +725,7 @@ func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) erro
 	}
 
 	var dlMeta canvasauth.DownloadMeta
-	if err := writeFileAtomic(destPath, 0o644, func(w io.Writer) error {
+	if err := writeFileAtomic(destPath, false, force, func(w io.Writer) error {
 		var dlErr error
 		dlMeta, dlErr = client.DownloadFile(ctx, fileID, w)
 		return dlErr
@@ -685,33 +757,45 @@ func (a *app) cmdUpload(ctx context.Context, g globalOpts, args []string) error 
 	fs.StringVar(&contentType, "content-type", "", "MIME content type (auto-detected if omitted)")
 	fs.StringVar(&folderPath, "folder-path", "", "optional parent_folder_path")
 	fs.StringVar(&onDuplicate, "on-duplicate", "", "optional duplicate policy: overwrite or rename")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, setFlags, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
 		return usageError{msg: "usage: upload [flags] <local-file>"}
 	}
-	if courseID < 0 || folderID < 0 || assignmentID < 0 {
-		return usageError{msg: "course, folder, and assignment IDs must be positive"}
+	if setFlags["course"] && courseID <= 0 {
+		return usageError{msg: "--course must be a positive integer"}
+	}
+	if setFlags["folder"] && folderID <= 0 {
+		return usageError{msg: "--folder must be a positive integer"}
+	}
+	if setFlags["assignment"] && assignmentID <= 0 {
+		return usageError{msg: "--assignment must be a positive integer"}
+	}
+	if setFlags["init-path"] && strings.TrimSpace(initPath) == "" {
+		return usageError{msg: "--init-path must not be empty"}
 	}
 	localPath := pos[0]
 
 	targetCount := 0
-	if initPath != "" {
+	if setFlags["init-path"] {
 		targetCount++
 	}
 	if selfTarget {
 		targetCount++
 	}
-	if folderID > 0 {
+	if setFlags["folder"] {
 		targetCount++
 	}
-	if courseID > 0 {
+	if setFlags["course"] {
 		targetCount++
 	}
 	if targetCount == 0 {
-		courseID = a.resolveCourseID(0)
+		courseID, err = a.resolveCourseID(0, false)
+		if err != nil {
+			return err
+		}
 		if courseID > 0 {
 			targetCount = 1
 		}
@@ -719,17 +803,17 @@ func (a *app) cmdUpload(ctx context.Context, g globalOpts, args []string) error 
 	if targetCount != 1 {
 		return usageError{msg: "upload requires exactly one target: --course, --folder, --self, or --init-path"}
 	}
-	if assignmentID > 0 && courseID <= 0 {
+	if setFlags["assignment"] && courseID <= 0 {
 		return usageError{msg: "--assignment requires --course (or CANVAS_COURSE_ID)"}
 	}
 
 	switch {
-	case initPath != "":
+	case setFlags["init-path"]:
 	case selfTarget:
 		initPath = canvasauth.SelfFilesUploadPath()
-	case folderID > 0:
+	case setFlags["folder"]:
 		initPath, err = canvasauth.FolderFilesUploadPath(folderID)
-	case assignmentID > 0:
+	case setFlags["assignment"]:
 		initPath, err = canvasauth.SubmissionFilesUploadPath(courseID, assignmentID)
 	default:
 		initPath, err = canvasauth.CourseFilesUploadPath(courseID)
@@ -784,14 +868,20 @@ func (a *app) cmdSubmit(ctx context.Context, g globalOpts, args []string) error 
 	fs.StringVar(&textBody, "text", "", "online_text_entry body, @filepath, or @- for stdin")
 	fs.StringVar(&submitURL, "url", "", "online_url submission URL")
 	fs.StringVar(&comment, "comment", "", "optional submission comment")
-	pos, err := parseSubcommandFlags(fs, args)
+	pos, setFlags, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
 		return usageError{msg: "submit takes no positional arguments"}
 	}
-	courseID = a.resolveCourseID(courseID)
+	courseID, err = a.resolveCourseID(courseID, setFlags["course"])
+	if err != nil {
+		return err
+	}
+	if setFlags["assignment"] && assignmentID <= 0 {
+		return usageError{msg: "--assignment must be a positive integer"}
+	}
 	if courseID <= 0 || assignmentID <= 0 {
 		return usageError{msg: "submit requires --course <id> and --assignment <id>"}
 	}
@@ -860,7 +950,7 @@ func (a *app) cmdSubmit(ctx context.Context, g globalOpts, args []string) error 
 		req.SubmissionType = canvasauth.SubmissionOnlineUpload
 		req.FileIDs = fileIDs
 	case textBody != "":
-		body, readErr := a.readStringOrFile(textBody)
+		body, readErr := a.readStringOrFile(ctx, textBody)
 		if readErr != nil {
 			return readErr
 		}
@@ -878,16 +968,21 @@ func (a *app) cmdSubmit(ctx context.Context, g globalOpts, args []string) error 
 	return a.writeJSON(sub)
 }
 
-func (a *app) resolveCourseID(flagVal int64) int64 {
-	if flagVal > 0 {
-		return flagVal
+func (a *app) resolveCourseID(flagVal int64, flagExplicit bool) (int64, error) {
+	if flagExplicit {
+		if flagVal <= 0 {
+			return 0, usageError{msg: "--course must be a positive integer"}
+		}
+		return flagVal, nil
 	}
 	if raw := strings.TrimSpace(a.getenv("CANVAS_COURSE_ID")); raw != "" {
-		if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 {
-			return id
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			return 0, usageError{msg: fmt.Sprintf("invalid CANVAS_COURSE_ID %q", raw)}
 		}
+		return id, nil
 	}
-	return 0
+	return 0, nil
 }
 
 func parseKeyValues(items []string) (url.Values, error) {
@@ -902,7 +997,79 @@ func parseKeyValues(items []string) (url.Values, error) {
 	return q, nil
 }
 
-func (a *app) readStringOrFile(val string) (string, error) {
+func readLineWithContext(ctx context.Context, r io.Reader) (string, error) {
+	type res struct {
+		line string
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		line, err := bufio.NewReader(io.LimitReader(r, maxCLIInputBytes+1)).ReadString('\n')
+		if len(line) > maxCLIInputBytes {
+			ch <- res{err: fmt.Errorf("stdin input exceeds %d byte limit", maxCLIInputBytes)}
+			return
+		}
+		if err != nil && errors.Is(err, io.EOF) {
+			err = nil
+		}
+		ch <- res{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case out := <-ch:
+		return out.line, out.err
+	}
+}
+
+func readAllLimitWithContext(ctx context.Context, r io.Reader, maxBytes int64) ([]byte, error) {
+	type res struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+		ch <- res{data: data, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case out := <-ch:
+		if out.err != nil {
+			return nil, out.err
+		}
+		if int64(len(out.data)) > maxBytes {
+			return nil, fmt.Errorf("stdin input exceeds %d byte limit", maxBytes)
+		}
+		return out.data, nil
+	}
+}
+
+func readPrivateSecretFile(path string) (string, error) {
+	f, info, err := openRegularFileNoFollow(path, true)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	if info.Size() > maxSecretBytes {
+		return "", fmt.Errorf("secret file %q exceeds %d byte limit", path, maxSecretBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSecretBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > maxSecretBytes {
+		return "", fmt.Errorf("secret file %q exceeds %d byte limit", path, maxSecretBytes)
+	}
+	sec := strings.TrimSpace(string(data))
+	if sec == "" {
+		return "", usageError{msg: fmt.Sprintf("secret file %q is empty", path)}
+	}
+	return sec, nil
+}
+
+func (a *app) readStringOrFile(ctx context.Context, val string) (string, error) {
 	if !strings.HasPrefix(val, "@") {
 		return val, nil
 	}
@@ -911,67 +1078,34 @@ func (a *app) readStringOrFile(val string) (string, error) {
 		return "", usageError{msg: "empty @file path"}
 	}
 	if p == "-" {
-		data, err := io.ReadAll(io.LimitReader(a.stdin, maxCLIInputBytes+1))
+		data, err := readAllLimitWithContext(ctx, a.stdin, maxCLIInputBytes)
 		if err != nil {
 			return "", err
 		}
-		if len(data) > maxCLIInputBytes {
-			return "", fmt.Errorf("stdin input exceeds %d byte limit", maxCLIInputBytes)
-		}
 		return string(data), nil
 	}
-	info, err := os.Stat(p)
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", usageError{msg: fmt.Sprintf("%q is not a regular file", p)}
-	}
-	if info.Size() > maxCLIInputBytes {
-		return "", fmt.Errorf("file %q exceeds %d byte limit", p, maxCLIInputBytes)
-	}
-	f, err := os.Open(p)
+	f, info, err := openRegularFileNoFollow(p, false)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	finfo, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !finfo.Mode().IsRegular() {
-		return "", usageError{msg: fmt.Sprintf("%q is not a regular file", p)}
+	if info.Size() > maxCLIInputBytes {
+		return "", fmt.Errorf("file %q exceeds %d byte limit", p, maxCLIInputBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxCLIInputBytes+1))
 	if err != nil {
 		return "", err
 	}
-	if len(data) > maxCLIInputBytes {
+	if int64(len(data)) > maxCLIInputBytes {
 		return "", fmt.Errorf("file %q exceeds %d byte limit", p, maxCLIInputBytes)
 	}
 	return string(data), nil
 }
 
 func openRegularUploadFile(path string) (*os.File, int64, string, string, error) {
-	pre, err := os.Stat(path)
+	f, info, err := openRegularFileNoFollow(path, false)
 	if err != nil {
 		return nil, 0, "", "", err
-	}
-	if !pre.Mode().IsRegular() {
-		return nil, 0, "", "", usageError{msg: fmt.Sprintf("%q is not a regular file", path)}
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, 0, "", "", err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, 0, "", "", err
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, 0, "", "", usageError{msg: fmt.Sprintf("%q is not a regular file", path)}
 	}
 	base := filepath.Base(path)
 	ct := mime.TypeByExtension(filepath.Ext(base))
@@ -979,58 +1113,4 @@ func openRegularUploadFile(path string) (*os.File, int64, string, string, error)
 		ct = "application/octet-stream"
 	}
 	return f, info.Size(), base, ct, nil
-}
-
-func writeFileAtomic(destPath string, perm os.FileMode, writeFn func(io.Writer) error) error {
-	if destPath == "" || strings.HasSuffix(destPath, string(filepath.Separator)) {
-		return usageError{msg: "output path must name a file"}
-	}
-	if info, err := os.Lstat(destPath); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("refusing to overwrite non-regular file %q", destPath)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-
-	dir := filepath.Dir(destPath)
-	dirPerm := os.FileMode(0o755)
-	if perm&0o077 == 0 {
-		dirPerm = 0o700
-	}
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".canvas-auth-out-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := writeFn(tmp); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }

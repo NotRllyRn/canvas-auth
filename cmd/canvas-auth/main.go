@@ -166,7 +166,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 
 // parseSubcommandFlags allows flags to appear before or after positional arguments while
 // respecting "--" as end-of-flags and delegating parsing/validation to flag.FlagSet.
-func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, map[string]bool, error) {
 	type boolFlag interface {
 		IsBoolFlag() bool
 	}
@@ -194,7 +194,6 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		}
 		f := fs.Lookup(flagName)
 		if f == nil {
-			// Unknown flag: let fs.Parse report the canonical flag error.
 			continue
 		}
 		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
@@ -208,12 +207,16 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, usageError{msg: err.Error(), printed: true}
+		return nil, nil, usageError{msg: err.Error(), printed: true}
 	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
 	posArgs = append(posArgs, fs.Args()...)
-	return posArgs, nil
+	return posArgs, setFlags, nil
 }
 
 func normalizeHTTPSOrigin(raw string) (string, error) {
@@ -255,6 +258,35 @@ func verifyPinnedOrigin(pinned, actual string) error {
 	return nil
 }
 
+// pinnedOriginStore enforces --base-url before any TokenSource refresh can send credentials
+// to a mismatched Canvas origin.
+type pinnedOriginStore struct {
+	inner  canvasauth.Store
+	pinned string
+}
+
+func (p *pinnedOriginStore) Load(ctx context.Context) (canvasauth.Session, error) {
+	s, err := p.inner.Load(ctx)
+	if err != nil {
+		return canvasauth.Session{}, err
+	}
+	if err := verifyPinnedOrigin(p.pinned, s.BaseURL); err != nil {
+		return canvasauth.Session{}, err
+	}
+	return s, nil
+}
+
+func (p *pinnedOriginStore) Update(ctx context.Context, fn func(*canvasauth.Session) error) error {
+	return p.inner.Update(ctx, func(s *canvasauth.Session) error {
+		if !s.Empty() {
+			if err := verifyPinnedOrigin(p.pinned, s.BaseURL); err != nil {
+				return err
+			}
+		}
+		return fn(s)
+	})
+}
+
 func (a *app) printUsage() {
 	fmt.Fprintln(a.stderr, `canvas-auth — headless Canvas LMS OAuth2 CLI
 
@@ -290,28 +322,46 @@ func (a *app) hasEnvCreds() bool {
 	return false
 }
 
-func (a *app) openStore(g globalOpts) (canvasauth.Store, string, error) {
+// openStore resolves the credential store, returning (store, sourceKind, filePathIfFileStore, err).
+// When g.baseURL is set, the returned store rejects mismatched origins before any refresh occurs.
+func (a *app) openStore(g globalOpts) (canvasauth.Store, string, string, error) {
 	hasEnv := a.hasEnvCreds()
 	if strings.TrimSpace(g.storePath) != "" && hasEnv {
-		return nil, "", usageError{msg: "ambiguous credentials: --store cannot be combined with CANVAS_AUTH_BUNDLE / CANVAS_*_TOKEN env vars"}
+		return nil, "", "", usageError{msg: "ambiguous credentials: --store cannot be combined with CANVAS_AUTH_BUNDLE / CANVAS_*_TOKEN env vars"}
 	}
-	if strings.TrimSpace(g.storePath) != "" {
-		return canvasauth.NewFileStore(g.storePath), "file", nil
+	var store canvasauth.Store
+	var source, filePath string
+	switch {
+	case strings.TrimSpace(g.storePath) != "":
+		filePath = g.storePath
+		store = canvasauth.NewFileStore(filePath)
+		source = "file"
+	case hasEnv:
+		store = canvasauth.NewEnvStore(a.getenv)
+		source = "env"
+	case strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE")) != "":
+		filePath = strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE"))
+		store = canvasauth.NewFileStore(filePath)
+		source = "file"
+	default:
+		p, err := a.defaultStoreFn()
+		if err != nil {
+			return nil, "", "", err
+		}
+		filePath = p
+		store = canvasauth.NewFileStore(filePath)
+		source = "file"
 	}
-	if hasEnv {
-		return canvasauth.NewEnvStore(a.getenv), "env", nil
+	if g.baseURL != "" {
+		store = &pinnedOriginStore{inner: store, pinned: g.baseURL}
 	}
-	if p := strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE")); p != "" {
-		return canvasauth.NewFileStore(p), "file", nil
-	}
-	p, err := a.defaultStoreFn()
-	if err != nil {
-		return nil, "", err
-	}
-	return canvasauth.NewFileStore(p), "file", nil
+	return store, source, filePath, nil
 }
 
 func (a *app) openFileStoreForLogin(g globalOpts) (*canvasauth.FileStore, string, error) {
+	if a.hasEnvCreds() {
+		return nil, "", usageError{msg: "ambiguous credentials: unset CANVAS_AUTH_BUNDLE / CANVAS_*_TOKEN env vars before running login"}
+	}
 	if p := strings.TrimSpace(g.storePath); p != "" {
 		return canvasauth.NewFileStore(p), p, nil
 	}
@@ -326,7 +376,7 @@ func (a *app) openFileStoreForLogin(g globalOpts) (*canvasauth.FileStore, string
 }
 
 func (a *app) openClient(g globalOpts) (*canvasauth.Client, *canvasauth.RefreshingTokenSource, canvasauth.Store, string, error) {
-	store, source, err := a.openStore(g)
+	store, source, _, err := a.openStore(g)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
