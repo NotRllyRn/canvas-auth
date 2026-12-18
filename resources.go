@@ -130,17 +130,19 @@ type Submission struct {
 	Attachments    []File     `json:"attachments,omitempty"`
 }
 
-// CoursesOptions filters ListCourses.
+// CoursesOptions filters ListCourses. Only fields defined on Course are decoded.
+// Use Paginate with your own type for other include[] expansions.
 type CoursesOptions struct {
 	EnrollmentState string   // e.g. "active", "completed"
-	Include         []string // e.g. "term", "total_scores", "syllabus_body"
+	Include         []string // e.g. "syllabus_body"
 }
 
-// AssignmentsOptions filters ListAssignments.
+// AssignmentsOptions filters ListAssignments. Only fields defined on Assignment are decoded.
+// Use Paginate with your own type for other include[] expansions, such as submission.
 type AssignmentsOptions struct {
-	Include []string // e.g. "submission", "score_statistics"
-	Bucket  string   // e.g. "upcoming", "undated", "overdue", "future"
-	OrderBy string   // e.g. "due_at", "position", "name"
+	Include []string
+	Bucket  string // e.g. "upcoming", "undated", "overdue", "future"
+	OrderBy string // e.g. "due_at", "position", "name"
 }
 
 // FilesOptions filters ListFiles.
