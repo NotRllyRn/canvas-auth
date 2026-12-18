@@ -1,0 +1,11 @@
+.env
+.env.*
+*.local
+.DS_Store
+node_modules/
+dist/
+bin/
+coverage/
+*.log
+tokens.json
+credentials.json
