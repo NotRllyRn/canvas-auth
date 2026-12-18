@@ -67,7 +67,8 @@ func syncDir(dir string) error {
 }
 
 func openPrivateRegularFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// O_NONBLOCK prevents blocking indefinitely if path is a FIFO/named pipe before f.Stat().
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotLoggedIn

@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const bundleVersion = 1
+const (
+	bundleVersion          = 1
+	maxCredentialsFileSize = 1 << 20 // 1 MiB symmetry limit for credentials read/write
+)
 
 // Store persists and transactionally updates a Canvas OAuth Session.
 // Implementations must serialize concurrent Update calls so refresh rotations
@@ -365,9 +368,12 @@ func (f *FileStore) readFile() (Session, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(file, maxDiagnosticBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(file, maxCredentialsFileSize+1))
 	if err != nil {
 		return Session{}, fmt.Errorf("canvasauth: read credentials: %w", err)
+	}
+	if len(data) > maxCredentialsFileSize {
+		return Session{}, errors.New("canvasauth: credentials file exceeds size limit")
 	}
 	var env bundleEnvelope
 	if err := json.Unmarshal(data, &env); err != nil {
@@ -391,6 +397,9 @@ func (f *FileStore) writeFileAtomic(dir string, s Session) error {
 		return err
 	}
 	data = append(data, '\n')
+	if len(data) > maxCredentialsFileSize {
+		return errors.New("canvasauth: serialized credentials exceed size limit")
+	}
 
 	tmp, err := os.CreateTemp(dir, ".canvas-auth-*.tmp")
 	if err != nil {

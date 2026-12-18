@@ -199,7 +199,7 @@ func (o *OAuthClient) MobileVerify(ctx context.Context, domain string) (MobileVe
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
 	if err != nil {
-		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "failed reading discovery response", Err: err}
+		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "failed reading discovery response", Err: sanitizeTransportErr(err)}
 	}
 	var res MobileVerifyResult
 	if err := json.Unmarshal(body, &res); err != nil {
@@ -605,7 +605,7 @@ func (o *OAuthClient) postToken(ctx context.Context, op, baseURL string, form ur
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
 	if err != nil {
-		return tokenResponse{}, &AuthError{Op: op, Description: "failed reading token response", Err: err}
+		return tokenResponse{}, &AuthError{Op: op, Description: "failed reading token response", Err: sanitizeTransportErr(err)}
 	}
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
