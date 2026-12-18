@@ -232,6 +232,10 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		}
 		s.BaseURL = norm
 
+		// Remember the durable on-disk refresh token BEFORE applying any unpersisted pending
+		// rotation so chained failed writes (A->B fails, then B->C fails) still match disk A.
+		durableRefresh := s.Token.RefreshToken
+
 		// If a previous rotation succeeded over the network but failed to persist,
 		// commit it now if the store still holds the pre-rotation refresh token.
 		if pendingCopy != nil {
@@ -254,7 +258,6 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 			return nil
 		}
 
-		prevRefresh := s.Token.RefreshToken
 		refreshed, err := ts.oauth.Refresh(ctx, *s)
 		if err != nil {
 			return err
@@ -262,7 +265,7 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		*s = refreshed
 		cp := refreshed
 		rotated = &cp
-		rotatedFrom = prevRefresh
+		rotatedFrom = durableRefresh
 		finalSnap = tokenSnapshot{baseURL: refreshed.BaseURL, accessToken: refreshed.Token.AccessToken}
 		return nil
 	})
@@ -307,6 +310,7 @@ type authTransport struct {
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
+		closeReqBody(req)
 		return nil, errors.New("canvasauth: nil request or URL")
 	}
 
@@ -333,8 +337,8 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.base.RoundTrip(clone)
 	}
 
-	// Reject conflicting Host header authority before attaching credentials.
-	if clone.Host != "" && normalizeHostPort(strings.ToLower(clone.URL.Scheme), clone.Host) != normalizeHostPort(strings.ToLower(clone.URL.Scheme), clone.URL.Host) {
+	// Reject non-ASCII or conflicting Host header authority before attaching credentials.
+	if clone.Host != "" && (!isASCIIHost(clone.Host) || normalizeHostPort(asciiLower(clone.URL.Scheme), clone.Host) != normalizeHostPort(asciiLower(clone.URL.Scheme), clone.URL.Host)) {
 		closeReqBody(req)
 		return nil, errors.New("canvasauth: request Host header conflicts with URL authority")
 	}

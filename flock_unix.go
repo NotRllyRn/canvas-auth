@@ -65,3 +65,30 @@ func syncDir(dir string) error {
 	}
 	return errClose
 }
+
+func openPrivateRegularFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotLoggedIn
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, errors.New("canvasauth: credentials path must be a regular file")
+		}
+		return nil, fmt.Errorf("canvasauth: open credentials: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("canvasauth: stat credentials: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errors.New("canvasauth: credentials path must be a regular file")
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		_ = f.Close()
+		return nil, fmt.Errorf("canvasauth: credentials file permissions %04o are too permissive (require 0600)", perm)
+	}
+	return f, nil
+}

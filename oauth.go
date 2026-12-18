@@ -183,7 +183,7 @@ func (o *OAuthClient) MobileVerify(ctx context.Context, domain string) (MobileVe
 
 	resp, err := o.noRedirectHTTPClient().Do(req)
 	if err != nil {
-		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "discovery request failed", Err: err}
+		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "discovery request failed", Err: sanitizeTransportErr(err)}
 	}
 	defer resp.Body.Close()
 
@@ -583,7 +583,7 @@ func (o *OAuthClient) postToken(ctx context.Context, op, baseURL string, form ur
 
 	resp, err := o.noRedirectHTTPClient().Do(req)
 	if err != nil {
-		return tokenResponse{}, &AuthError{Op: op, Description: "token request failed", Err: err}
+		return tokenResponse{}, &AuthError{Op: op, Description: "token request failed", Err: sanitizeTransportErr(err)}
 	}
 	defer resp.Body.Close()
 
@@ -657,10 +657,10 @@ func normalizeDomain(input string) (string, error) {
 		s = u.Host
 	}
 	s = strings.TrimSuffix(s, "/")
-	if strings.ContainsAny(s, "/?#@ \t\r\n") {
+	if !isASCIIHost(s) || strings.ContainsAny(s, "/?#@ \t\r\n") {
 		return "", errors.New("invalid domain")
 	}
-	return strings.ToLower(s), nil
+	return asciiLower(s), nil
 }
 
 func parseAbsoluteURL(raw string, allowHTTP bool) (*url.URL, error) {
@@ -671,7 +671,10 @@ func parseAbsoluteURL(raw string, allowHTTP bool) (*url.URL, error) {
 	if u.User != nil {
 		return nil, errors.New("URL must not contain userinfo")
 	}
-	switch strings.ToLower(u.Scheme) {
+	if !isASCIIHost(u.Host) {
+		return nil, errors.New("non-ASCII hostname is not supported")
+	}
+	switch asciiLower(u.Scheme) {
 	case "https":
 	case "http":
 		if !allowHTTP {
@@ -691,13 +694,13 @@ func normalizeOrigin(raw string, allowHTTP bool) (string, error) {
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("base URL must be an origin without path, query, or fragment")
 	}
-	scheme := strings.ToLower(u.Scheme)
+	scheme := asciiLower(u.Scheme)
 	host := normalizeHostPort(scheme, u.Host)
 	return scheme + "://" + host, nil
 }
 
 func normalizeHostPort(scheme, host string) string {
-	h := strings.ToLower(host)
+	h := asciiLower(host)
 	if scheme == "https" {
 		h = strings.TrimSuffix(h, ":443")
 	} else if scheme == "http" {
@@ -710,12 +713,64 @@ func sameOriginURL(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	sa := strings.ToLower(a.Scheme)
-	sb := strings.ToLower(b.Scheme)
+	if !isASCIIHost(a.Host) || !isASCIIHost(b.Host) {
+		return false
+	}
+	sa := asciiLower(a.Scheme)
+	sb := asciiLower(b.Scheme)
 	if sa != sb {
 		return false
 	}
 	return normalizeHostPort(sa, a.Host) == normalizeHostPort(sb, b.Host)
+}
+
+// isASCIIHost rejects non-ASCII bytes and control characters so origin comparisons
+// cannot diverge from net/http's IDNA/ASCII host resolution (e.g. Unicode Kelvin 'K' vs 'k').
+func isASCIIHost(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
+// sanitizeTransportErr strips raw URLs/headers embedded in *url.Error while preserving
+// context cancellation and deadline semantics.
+func sanitizeTransportErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Timeout() {
+			return errors.New("request timed out")
+		}
+		return errors.New("HTTP transport error")
+	}
+	return errors.New("HTTP request error")
 }
 
 func redactPresence(s string) string {

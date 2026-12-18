@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -358,25 +359,14 @@ func (f *FileStore) Update(ctx context.Context, fn func(*Session) error) error {
 }
 
 func (f *FileStore) readFile() (Session, error) {
-	info, err := os.Lstat(f.Path)
+	file, err := openPrivateRegularFile(f.Path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Session{}, ErrNotLoggedIn
-		}
-		return Session{}, fmt.Errorf("canvasauth: stat credentials: %w", err)
+		return Session{}, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return Session{}, errors.New("canvasauth: credentials path must be a regular file")
-	}
-	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return Session{}, fmt.Errorf("canvasauth: credentials file permissions %04o are too permissive (require 0600)", perm)
-	}
+	defer func() { _ = file.Close() }()
 
-	data, err := os.ReadFile(f.Path)
+	data, err := io.ReadAll(io.LimitReader(file, maxDiagnosticBodyBytes))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Session{}, ErrNotLoggedIn
-		}
 		return Session{}, fmt.Errorf("canvasauth: read credentials: %w", err)
 	}
 	var env bundleEnvelope

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -210,6 +211,122 @@ func TestTokenSourcePersistenceFailureRetainsRotation(t *testing.T) {
 	saved, _ := flaky.Load(context.Background())
 	if saved.Token.RefreshToken != "new-ref-only-valid-one" {
 		t.Fatalf("rotated refresh token was lost: %+v", saved)
+	}
+}
+
+func TestTokenSourceChainedFailedPersistRetainsDurablePredecessor(t *testing.T) {
+	t.Parallel()
+
+	var step atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch step.Add(1) {
+		case 1:
+			if r.Form.Get("refresh_token") != "ref-A" {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "acc-B",
+				"refresh_token": "ref-B",
+				"expires_in":    10, // expires quickly
+			})
+		case 2:
+			if r.Form.Get("refresh_token") != "ref-B" {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "acc-C",
+				"refresh_token": "ref-C",
+				"expires_in":    3600,
+			})
+		default:
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	flaky := &failNTimesCommitStore{
+		sess: Session{
+			BaseURL:      srv.URL,
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			Token:        Token{AccessToken: "acc-A", RefreshToken: "ref-A", Expiry: curNow.Add(-time.Minute)},
+		},
+		failRemaining: 2, // both A->B and B->C fail to persist
+	}
+	ts, err := NewTokenSource(TokenSourceConfig{
+		Store: flaky,
+		OAuth: &OAuthClient{HTTPClient: srv.Client(), Now: nowFn},
+		Now:   nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewTokenSource: %v", err)
+	}
+
+	// 1) A -> B succeeds over network, fails commit. Disk still holds ref-A.
+	if _, err := ts.Token(context.Background()); err == nil {
+		t.Fatal("expected first commit failure")
+	}
+
+	// Advance clock so B is also expired before next attempt.
+	nowMu.Lock()
+	curNow = curNow.Add(5 * time.Minute)
+	nowMu.Unlock()
+
+	// 2) B -> C succeeds over network, fails commit. Disk STILL holds ref-A.
+	if _, err := ts.Token(context.Background()); err == nil {
+		t.Fatal("expected second commit failure")
+	}
+
+	// 3) Third attempt commits C against disk ref-A without making a 3rd network call.
+	tok, err := ts.Token(context.Background())
+	if err != nil || tok != "acc-C" {
+		t.Fatalf("expected acc-C committed, got %q (err=%v)", tok, err)
+	}
+	if step.Load() != 2 {
+		t.Fatalf("expected 2 network refreshes total, got %d", step.Load())
+	}
+	saved, _ := flaky.Load(context.Background())
+	if saved.Token.RefreshToken != "ref-C" {
+		t.Fatalf("expected ref-C persisted, got %+v", saved)
+	}
+}
+
+func TestSameOriginRejectsUnicodeKelvinSpoofAndNilURLClosesBody(t *testing.T) {
+	t.Parallel()
+
+	// U+212A Kelvin sign folds to 'k' under Unicode strings.ToLower but is a distinct IDNA host.
+	uASCII, _ := parseAbsoluteURL("https://k.example.edu", false)
+	uKelvin, _ := url.Parse("https://\u212a.example.edu/api/v1/users/self")
+	if sameOriginURL(uASCII, uKelvin) {
+		t.Fatal("sameOriginURL must reject non-ASCII Unicode lookalike hostnames")
+	}
+
+	store := NewMemoryStore(Session{
+		BaseURL: "https://k.example.edu",
+		Token:   Token{AccessToken: "tok"},
+	})
+	ts, _ := NewTokenSource(TokenSourceConfig{Store: store})
+	tr := ts.Transport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("should not reach base transport")
+		return nil, nil
+	}))
+	body := &trackCloseBody{Reader: strings.NewReader("x")}
+	if _, err := tr.RoundTrip(&http.Request{Method: http.MethodPost, Body: body}); err == nil {
+		t.Fatal("expected error for nil URL")
+	}
+	if !body.closed {
+		t.Fatal("expected nil-URL RoundTrip to close request body")
 	}
 }
 
@@ -508,6 +625,36 @@ func (h *hookStore) Update(ctx context.Context, fn func(*Session) error) error {
 		}
 	})
 	return h.inner.Update(ctx, fn)
+}
+
+type failNTimesCommitStore struct {
+	mu            sync.Mutex
+	sess          Session
+	failRemaining int
+}
+
+func (f *failNTimesCommitStore) Load(context.Context) (Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sess.Empty() {
+		return Session{}, ErrNotLoggedIn
+	}
+	return f.sess, nil
+}
+
+func (f *failNTimesCommitStore) Update(_ context.Context, fn func(*Session) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	draft := f.sess
+	if err := fn(&draft); err != nil {
+		return err
+	}
+	if f.failRemaining > 0 {
+		f.failRemaining--
+		return errors.New("disk full")
+	}
+	f.sess = draft
+	return nil
 }
 
 type trackCloseBody struct {
