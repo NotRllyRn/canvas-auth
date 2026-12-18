@@ -113,21 +113,18 @@ func openRegularFileNoFollow(path string, requirePrivate bool) (*os.File, os.Fil
 
 // verifySafeStagingDir requires the destination directory to prevent other unprivileged users from
 // unlinking or replacing our 0700 staging subdirectory before Root.Link runs (either owned by euid
-// with no group/other write bits, or POSIX sticky bit set like /tmp).
+// with no group/other write bits, or sticky and owned by root or euid).
 func verifySafeStagingDir(root *os.Root) error {
 	info, err := root.Stat(".")
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSticky != 0 {
-		return nil
-	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return errors.New("cannot verify destination directory ownership")
 	}
-	if st.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0o022 != 0 {
-		return errors.New("refusing to stage output in a non-sticky shared writable directory")
+	if !safeStagingDir(info.Mode(), st.Uid, uint32(os.Geteuid())) {
+		return errors.New("refusing to stage output in an untrusted directory")
 	}
 	return nil
 }

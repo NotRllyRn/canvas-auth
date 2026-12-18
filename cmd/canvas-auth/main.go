@@ -357,6 +357,9 @@ func (a *app) openFileStoreForLogin(g globalOpts) (*canvasauth.FileStore, string
 	if a.hasEnvCreds() {
 		return nil, "", usageError{msg: "ambiguous credentials: unset CANVAS_AUTH_BUNDLE / CANVAS_*_TOKEN env vars before running login"}
 	}
+	if !posixPrivateFilesSupported {
+		return nil, "", canvasauth.ErrUnsupportedPlatform
+	}
 	if p := strings.TrimSpace(g.storePath); p != "" {
 		return canvasauth.NewFileStore(p), p, nil
 	}

@@ -38,7 +38,7 @@ func TestSplitRawPathValidation(t *testing.T) {
 	}
 
 	// Rejects Windows drive-relative ("C:foo"), root-relative ("\foo"), UNC, and ".." paths.
-	for _, bad := range []string{`C:foo`, `c:dir\file.txt`, `\foo\bar`, `/foo/bar`, `\\srv\share\f`, `C:\dir\..`, `C:\dir\.`, `C:\a\..\b`} {
+	for _, bad := range []string{`C:\dir\`, `C:foo`, `c:dir\file.txt`, `\foo\bar`, `/foo/bar`, `\\srv\share\f`, `C:\dir\..`, `C:\dir\.`, `C:\a\..\b`} {
 		if _, _, _, _, err := splitRawPathForOS(bad, true); err == nil {
 			t.Fatalf("expected Windows splitRawPath(%q) to fail", bad)
 		}
@@ -153,6 +153,24 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"login", "--domain", "canvas.example.edu", "--raw-code", "c1"}); code != exitUsage {
 		t.Fatalf("login with CANVAS_AUTH_BUNDLE exit=%d, want %d", code, exitUsage)
+	}
+
+	if !posixPrivateFilesSupported {
+		for _, args := range [][]string{
+			{"bundle", "--out", "ci.bundle"},
+			{"download", "55", "--out", "lecture.pdf"},
+			{"download", "55", "--dir", "."},
+			{"login", "--domain", "canvas.example.edu", "--client-id", "test"},
+		} {
+			a, out, errBuf = makeApp(strings.NewReader(""))
+			if args[0] == "login" {
+				a.getenv = func(string) string { return "" }
+			}
+			code := a.run(context.Background(), args)
+			if code != exitRuntime || out.Len() != 0 || errBuf.String() != "error: "+canvasauth.ErrUnsupportedPlatform.Error()+"\n" {
+				t.Errorf("%v: expected only an unsupported platform error, got exit %d, stderr %q", args, code, errBuf.String())
+			}
+		}
 	}
 
 	// status --verify works without leaking secrets.

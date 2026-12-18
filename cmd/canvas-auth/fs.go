@@ -59,17 +59,11 @@ func validateRawPathSemantics(raw string, isWindows bool) (isAbs bool, vol strin
 		return false, "", raw, nil
 	}
 
-	vol = filepath.VolumeName(raw)
-	rest = strings.TrimPrefix(raw, vol)
-	isAbs = filepath.IsAbs(raw)
-	if isAbs {
-		rest = strings.TrimLeft(rest, string(filepath.Separator)+"/")
-	}
-	return isAbs, vol, rest, nil
+	return strings.HasPrefix(raw, "/"), "", strings.TrimLeft(raw, "/"), nil
 }
 
 func splitRawPathForOS(raw string, isWindows bool) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
-	if raw == "" || strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, `\`) {
+	if raw == "" || strings.HasSuffix(raw, "/") || (isWindows && strings.HasSuffix(raw, `\`)) {
 		return false, "", nil, "", usageError{msg: "path must name a file"}
 	}
 	isAbs, vol, rest, err := validateRawPathSemantics(raw, isWindows)
@@ -126,8 +120,16 @@ func splitRawDir(raw string) (isAbs bool, vol string, dirParts []string, err err
 	return splitRawDirForOS(raw, runtime.GOOS == "windows")
 }
 
+func safeStagingDir(mode os.FileMode, owner, euid uint32) bool {
+	// A sticky directory's owner can still replace a staging entry before Root.Link.
+	if mode&os.ModeSticky != 0 {
+		return owner == 0 || owner == euid
+	}
+	return owner == euid && mode.Perm()&0o022 == 0
+}
+
 func validateSingleLeaf(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+	if name == "." || !filepath.IsLocal(name) || filepath.Base(name) != name {
 		return fmt.Errorf("invalid filename %q", name)
 	}
 	return nil

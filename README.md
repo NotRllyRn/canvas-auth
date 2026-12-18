@@ -10,6 +10,12 @@ Zero-dependency Go library and CLI for headless Canvas LMS authentication and fu
 
 ## Quick Start
 
+### Platform support
+
+Build with Go 1.25+. Linux, macOS, FreeBSD, NetBSD, OpenBSD and DragonFly BSD support local login, `FileStore`, `download` and `bundle --out`. On macOS and BSD, use trusted local paths.
+
+On Windows and illumos, use `CANVAS_AUTH_BUNDLE` for API commands such as `courses` and `assignments`. Local credential storage and CLI file output are unavailable. See [platform limits](docs/ci.md#platform-limits).
+
 ### Install / Build
 
 ```bash

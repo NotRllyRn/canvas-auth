@@ -1,5 +1,13 @@
 # CI & Automation Guide
 
+## Platform limits
+
+- **Linux** supports local login and `FileStore`. For `download --out`, `download --dir` and `bundle --out`, the CLI holds open directory handles and uses `linkat` to publish a complete file without overwriting an existing entry.
+- **macOS, FreeBSD, NetBSD, OpenBSD and DragonFly BSD** support the same commands. The CLI uses Go’s `os.Root` to publish files. Use an output directory you own with no group or other write access. A shared sticky directory is allowed only if you or root own it.
+- **Windows and illumos** do not support local login, `FileStore`, `--client-secret-file`, both CLI download modes and `bundle --out`. Create the bundle on a supported host and inject it as `CANVAS_AUTH_BUNDLE` for API commands. Go callers can stream downloads to their own `io.Writer`.
+
+Use private directories for credentials. On macOS, BSD and illumos, use trusted paths for local file operations. If another user can replace a directory component with a named pipe during traversal, Go’s `os.Root.OpenRoot` can block before the CLI verifies the opened directory. On illumos, the same risk applies to the input file itself. Prefer Linux for runners with untrusted local users.
+
 ## Exporting a Single CI Secret
 
 After running `canvas-auth login --domain canvas.example.edu` locally, export the versioned bundle directly into your secret store (`--unsafe-stdout` is required explicitly so secrets are never accidentally logged in terminals, files, or CI step logs):
