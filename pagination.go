@@ -1,10 +1,12 @@
 package canvasauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"net/http"
 	"net/url"
@@ -39,7 +41,7 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 			return
 		}
 
-		nextURL, cleanPath, err := buildAPIURL(snap.BaseURL, path, q)
+		nextURL, initialPath, err := buildAPIURL(snap.BaseURL, path, q)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -76,14 +78,15 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 				snap = freshSnap
 			}
 
-			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, cleanPath, snap, "", nil, true, false)
+			// Always report caller's initialPath in errors (never untrusted server Link paths).
+			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, initialPath, snap, "", nil, true, false)
 			if err != nil {
 				yield(nil, err)
 				return
 			}
 			remaining := c.maxTotalBytes - totalBytes
 			pageLimit := min(c.maxResponseBytes, remaining)
-			raw, readErr := readBoundedJSONWithLimit(resp.Body, pageLimit)
+			raw, rawCount, readErr := readBoundedJSONWithLimit(resp.Body, pageLimit)
 			linkHeaders := append([]string(nil), resp.Header.Values("Link")...)
 			_ = resp.Body.Close()
 
@@ -91,7 +94,7 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 				yield(nil, readErr)
 				return
 			}
-			totalBytes += int64(len(raw))
+			totalBytes += rawCount
 
 			if !yield(json.RawMessage(raw), nil) {
 				return
@@ -113,7 +116,6 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 			}
 			curU = resolved
 			nextURL = resolved.String()
-			cleanPath = resolved.Path
 		}
 
 		yield(nil, fmt.Errorf("canvasauth: pagination exceeded max page limit (%d)", c.maxPages))
@@ -121,7 +123,7 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 }
 
 // Paginate fetches all pages from a paginated Canvas GET endpoint returning JSON arrays
-// and unmarshals all elements into a flat slice of T, bounded by Client.maxTotalBytes and Client.maxPaginateItems.
+// and stream-decodes elements into a flat slice of T, bounded by Client.maxTotalBytes and Client.maxPaginateItems.
 func Paginate[T any](ctx context.Context, c *Client, path string, query url.Values) ([]T, error) {
 	if c == nil {
 		return nil, errors.New("canvasauth: nil client")
@@ -131,14 +133,31 @@ func Paginate[T any](ctx context.Context, c *Client, path string, query url.Valu
 		if err != nil {
 			return nil, err
 		}
-		var items []T
-		if err := json.Unmarshal(page, &items); err != nil {
-			return nil, fmt.Errorf("canvasauth: decode paginated page: %w", err)
+		dec := json.NewDecoder(bytes.NewReader(page))
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("canvasauth: failed to decode paginated page")
 		}
-		if len(all)+len(items) > c.maxPaginateItems {
-			return nil, fmt.Errorf("canvasauth: pagination exceeded max item limit (%d)", c.maxPaginateItems)
+		delim, ok := tok.(json.Delim)
+		if !ok || delim != '[' {
+			return nil, errors.New("canvasauth: paginated page is not a JSON array")
 		}
-		all = append(all, items...)
+		for dec.More() {
+			if len(all) >= c.maxPaginateItems {
+				return nil, fmt.Errorf("canvasauth: pagination exceeded max item limit (%d)", c.maxPaginateItems)
+			}
+			var item T
+			if err := dec.Decode(&item); err != nil {
+				return nil, errors.New("canvasauth: failed to decode paginated item")
+			}
+			all = append(all, item)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, errors.New("canvasauth: malformed paginated JSON array")
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, errors.New("canvasauth: trailing data after paginated JSON array")
+		}
 	}
 	return all, nil
 }
@@ -174,9 +193,7 @@ func canonicalURLKey(u *url.URL) string {
 		b.WriteByte('?')
 		first := true
 		for _, k := range keys {
-			vals := append([]string(nil), q[k]...)
-			slices.Sort(vals)
-			for _, v := range vals {
+			for _, v := range q[k] {
 				if !first {
 					b.WriteByte('&')
 				}
@@ -207,6 +224,10 @@ func resolveSafeNextLink(currentURL, baseU *url.URL, nextRaw string, allowInsecu
 	}
 	if ref.User != nil {
 		return nil, errors.New("canvasauth: pagination next link must not contain userinfo")
+	}
+	// Reject raw or percent-encoded dot segments BEFORE ResolveReference can normalize them away.
+	if hasUnsafePathSegments(ref.EscapedPath()) {
+		return nil, errors.New("canvasauth: pagination Link with unsafe path traversal rejected")
 	}
 	resolved := currentURL.ResolveReference(ref)
 	if resolved.User != nil {

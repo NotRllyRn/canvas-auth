@@ -23,7 +23,7 @@ const (
 
 // ClientConfig configures NewClient.
 type ClientConfig struct {
-	TokenSource       TokenSource
+	TokenSource       SnapshotTokenSource
 	BaseURL           string // optional pinned origin; when set, session origin must match
 	HTTPClient        *http.Client
 	UserAgent         string
@@ -37,7 +37,7 @@ type ClientConfig struct {
 
 // Client is an origin-bound Canvas LMS HTTP API client supporting REST, pagination, and GraphQL.
 type Client struct {
-	tokens           TokenSource
+	tokens           SnapshotTokenSource
 	pinnedBaseURL    string
 	httpClient       *http.Client
 	userAgent        string
@@ -282,7 +282,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		return nil
 	}
 
-	raw, err := c.readBoundedJSON(resp.Body)
+	raw, _, err := c.readBoundedJSON(resp.Body)
 	if err != nil {
 		return err
 	}
@@ -290,7 +290,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		return nil
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
-		return fmt.Errorf("canvasauth: decode JSON response: %w", err)
+		return errors.New("canvasauth: failed to decode JSON response")
 	}
 	return nil
 }
@@ -300,19 +300,22 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, dst
 	return c.Do(ctx, http.MethodGet, path, query, nil, dst)
 }
 
-func (c *Client) readBoundedJSON(r io.Reader) ([]byte, error) {
+func (c *Client) readBoundedJSON(r io.Reader) ([]byte, int64, error) {
 	return readBoundedJSONWithLimit(r, c.maxResponseBytes)
 }
 
-func readBoundedJSONWithLimit(r io.Reader, limit int64) ([]byte, error) {
+func readBoundedJSONWithLimit(r io.Reader, limit int64) ([]byte, int64, error) {
+	if limit < 0 {
+		return nil, 0, errors.New("canvasauth: response byte budget exhausted")
+	}
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("canvasauth: read response body: %w", sanitizeTransportErr(err))
+		return nil, 0, fmt.Errorf("canvasauth: read response body: %w", sanitizeTransportErr(err))
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("canvasauth: response exceeds %d byte limit", limit)
+		return nil, int64(len(data)), fmt.Errorf("canvasauth: response exceeds %d byte limit", limit)
 	}
-	return stripCanvasJSONPrefix(data), nil
+	return stripCanvasJSONPrefix(data), int64(len(data)), nil
 }
 
 // stripCanvasJSONPrefix removes optional UTF-8 BOM, leading ASCII whitespace, and

@@ -76,7 +76,8 @@ func (e *AuthError) Unwrap() error {
 	return e.Err
 }
 
-// APIError describes a non-2xx Canvas HTTP API response without exposing sensitive headers or URLs.
+// APIError describes a non-2xx Canvas HTTP API response without exposing sensitive headers,
+// URLs, or untrusted server metadata in Error(). Callers may inspect RequestID explicitly.
 type APIError struct {
 	Method    string
 	Path      string
@@ -91,9 +92,6 @@ func (e *APIError) Error() string {
 	if e.Message != "" {
 		b.WriteString(": ")
 		b.WriteString(e.Message)
-	}
-	if e.RequestID != "" {
-		fmt.Fprintf(&b, " (request_id=%s)", e.RequestID)
 	}
 	return b.String()
 }

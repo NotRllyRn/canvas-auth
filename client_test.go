@@ -104,7 +104,7 @@ func TestClientWhilePrefixFixedErrorsAndTypedReads(t *testing.T) {
 		}
 	}
 
-	// APIError uses fixed status text (never echoes response body or query params).
+	// APIError uses fixed status text (never echoes response body, query params, or untrusted request_id in Error()).
 	var dummy map[string]any
 	err = client.GetJSON(context.Background(), "/api/v1/missing", url.Values{"secret": {"dont-leak"}}, &dummy)
 	var apiErr *APIError
@@ -114,8 +114,8 @@ func TestClientWhilePrefixFixedErrorsAndTypedReads(t *testing.T) {
 	if apiErr.Status != 404 || apiErr.RequestID != "req-404" || apiErr.Message != "Not Found" {
 		t.Fatalf("unexpected APIError: %+v", apiErr)
 	}
-	if strings.Contains(apiErr.Error(), "ECHOED_SECRET_BODY") || strings.Contains(apiErr.Error(), "dont-leak") {
-		t.Fatalf("APIError leaked body or query: %v", apiErr)
+	if strings.Contains(apiErr.Error(), "ECHOED_SECRET_BODY") || strings.Contains(apiErr.Error(), "dont-leak") || strings.Contains(apiErr.Error(), "req-404") {
+		t.Fatalf("APIError.Error() leaked body, query, or untrusted request_id: %v", apiErr)
 	}
 
 	// Invalid request ID header is discarded.
@@ -265,6 +265,16 @@ func TestPaginationGuardsNilRequestCanonicalCyclesLimitsAndRFC8288(t *testing.T)
 		case "/api/v1/traversal":
 			w.Header().Set("Link", fmt.Sprintf("<%s/api/v1/%%2e%%2e/admin>; rel=\"next\"", srv.URL))
 			_, _ = w.Write([]byte(`[{"id":1}]`))
+		case "/api/v1/raw-dot-traversal":
+			// Raw dot segment that ResolveReference would normalize under /api/v1/other must still be rejected.
+			w.Header().Set("Link", `</api/v1/sub/../other>; rel="next"`)
+			_, _ = w.Write([]byte(`[{"id":1}]`))
+		case "/api/v1/padded":
+			// Leading whitespace + while(1); must count toward MaxTotalBytes before stripping.
+			w.Header().Set("Link", fmt.Sprintf("<%s/api/v1/padded?p=2>; rel=\"next\"", srv.URL))
+			_, _ = w.Write([]byte(strings.Repeat(" ", 40) + "while(1);[{\"id\":1}]"))
+		case "/api/v1/badtime":
+			_, _ = w.Write([]byte(`{"id":1,"start_at":"SECRET_RAW_TIME_VALUE"}`))
 		case "/api/v1/reordered-cycle":
 			// Points back to same page with reordered query params.
 			w.Header().Set("Link", fmt.Sprintf("<%s/api/v1/reordered-cycle?per_page=100&a=1&b=2>; rel=\"next\"", srv.URL))
@@ -320,6 +330,26 @@ func TestPaginationGuardsNilRequestCanonicalCyclesLimitsAndRFC8288(t *testing.T)
 
 	if _, err := Paginate[Course](context.Background(), client, "/api/v1/traversal", nil); err == nil {
 		t.Fatal("expected encoded dot-segment traversal Link rejection")
+	}
+
+	if _, err := Paginate[Course](context.Background(), client, "/api/v1/raw-dot-traversal", nil); err == nil {
+		t.Fatal("expected raw dot-segment Link rejection before ResolveReference")
+	}
+
+	// Malformed timestamp decode error must NOT leak raw response values.
+	var badCourse Course
+	if err := client.GetJSON(context.Background(), "/api/v1/badtime", nil, &badCourse); err == nil || strings.Contains(err.Error(), "SECRET_RAW_TIME_VALUE") {
+		t.Fatalf("malformed JSON decode leaked value or succeeded: %v", err)
+	}
+
+	// Cumulative MaxTotalBytes counts raw body bytes BEFORE prefix/whitespace stripping.
+	tightClient, _ := NewClient(ClientConfig{
+		TokenSource:   ts,
+		HTTPClient:    nilReqClient,
+		MaxTotalBytes: 80,
+	})
+	if _, err := Paginate[Course](context.Background(), tightClient, "/api/v1/padded", nil); err == nil {
+		t.Fatal("expected MaxTotalBytes exhaustion on whitespace-padded pages")
 	}
 
 	if _, err := Paginate[Course](context.Background(), client, "/api/v1/reordered-cycle", url.Values{"b": {"2"}, "a": {"1"}}); err == nil {
@@ -398,7 +428,7 @@ func TestGraphQLSuccessHTTP400EnvelopeAndJoinedPartialDecode(t *testing.T) {
 	// Incompatible partial data decode error is joined with *GraphQLError.
 	err = client.GraphQL(context.Background(), `query badpartial { course { name } }`, nil, &out)
 	gqlErr = nil
-	if !errors.As(err, &gqlErr) || !strings.Contains(err.Error(), "decode graphql data") {
+	if !errors.As(err, &gqlErr) || !strings.Contains(err.Error(), "failed to decode graphql data") {
 		t.Fatalf("expected joined GraphQLError + decode error, got %v", err)
 	}
 }

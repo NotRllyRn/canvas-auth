@@ -30,11 +30,16 @@ func (s AuthSnapshot) String() string {
 // GoString redacts the bearer token for %#v formatting.
 func (s AuthSnapshot) GoString() string { return s.String() }
 
-// TokenSource provides valid Canvas bearer tokens atomically bound to a single tenant origin.
+// TokenSource provides valid Canvas bearer tokens bound to a single tenant origin.
 type TokenSource interface {
 	BaseURL(ctx context.Context) (string, error)
 	Token(ctx context.Context) (string, error)
 	RefreshAfter401(ctx context.Context, rejectedToken string) (string, error)
+}
+
+// SnapshotTokenSource atomically pairs a normalized Canvas origin with the bearer token
+// issued for that origin. *RefreshingTokenSource implements both TokenSource and SnapshotTokenSource.
+type SnapshotTokenSource interface {
 	Snapshot(ctx context.Context) (AuthSnapshot, error)
 	RefreshSnapshotAfter401(ctx context.Context, rejectedToken string) (AuthSnapshot, error)
 }

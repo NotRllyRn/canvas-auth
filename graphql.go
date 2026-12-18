@@ -32,9 +32,6 @@ func (e *GraphQLError) Error() string {
 	if e.StatusCode != 0 && e.StatusCode != http.StatusOK {
 		fmt.Fprintf(&b, " (HTTP %d)", e.StatusCode)
 	}
-	if e.RequestID != "" {
-		fmt.Fprintf(&b, " (request_id=%s)", e.RequestID)
-	}
 	return b.String()
 }
 
@@ -80,11 +77,7 @@ func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[str
 	reqID := requestIDFromHeader(resp.Header)
 	statusCode := resp.StatusCode
 
-	readLimit := c.maxResponseBytes
-	if statusCode < 200 || statusCode >= 300 {
-		readLimit = min(c.maxResponseBytes, maxDiagnosticBodyBytes)
-	}
-	raw, readErr := readBoundedJSONWithLimit(resp.Body, readLimit)
+	raw, _, readErr := readBoundedJSONWithLimit(resp.Body, c.maxResponseBytes)
 	_ = resp.Body.Close()
 
 	if statusCode < 200 || statusCode >= 300 {
@@ -108,7 +101,7 @@ func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[str
 
 	var env graphqlEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("canvasauth: decode graphql response: %w", err)
+		return nil, errors.New("canvasauth: failed to decode graphql response")
 	}
 	if len(env.Errors) > 0 {
 		return json.RawMessage(raw), &GraphQLError{
@@ -131,7 +124,7 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 	}
 	var env graphqlEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		decodeErr := fmt.Errorf("canvasauth: decode graphql envelope: %w", err)
+		decodeErr := errors.New("canvasauth: failed to decode graphql envelope")
 		if gqlErr != nil {
 			return errors.Join(gqlErr, decodeErr)
 		}
@@ -139,7 +132,7 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 	}
 	if dst != nil && len(env.Data) > 0 && !bytes.Equal(bytes.TrimSpace(env.Data), []byte("null")) {
 		if err := json.Unmarshal(env.Data, dst); err != nil {
-			decodeErr := fmt.Errorf("canvasauth: decode graphql data: %w", err)
+			decodeErr := errors.New("canvasauth: failed to decode graphql data")
 			if gqlErr != nil {
 				return errors.Join(gqlErr, decodeErr)
 			}
