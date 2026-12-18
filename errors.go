@@ -76,7 +76,8 @@ func (e *AuthError) Unwrap() error {
 	return e.Err
 }
 
-// APIError describes a non-2xx Canvas HTTP API response without exposing sensitive headers or URLs.
+// APIError describes a non-2xx Canvas HTTP API response without exposing sensitive headers,
+// URLs, or untrusted server metadata in Error(). Callers may inspect RequestID explicitly.
 type APIError struct {
 	Method    string
 	Path      string
@@ -91,9 +92,6 @@ func (e *APIError) Error() string {
 	if e.Message != "" {
 		b.WriteString(": ")
 		b.WriteString(e.Message)
-	}
-	if e.RequestID != "" {
-		fmt.Fprintf(&b, " (request_id=%s)", e.RequestID)
 	}
 	return b.String()
 }
@@ -132,8 +130,27 @@ func requestIDFromHeader(h http.Header) string {
 	if h == nil {
 		return ""
 	}
-	if v := h.Get("X-Request-Context-Id"); v != "" {
-		return v
+	v := h.Get("X-Request-Context-Id")
+	if v == "" {
+		v = h.Get("X-Request-Id")
 	}
-	return h.Get("X-Request-Id")
+	return sanitizeRequestID(v)
+}
+
+func sanitizeRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':'
+		if !ok {
+			return ""
+		}
+	}
+	return s
 }
