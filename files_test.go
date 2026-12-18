@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -241,8 +242,18 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 	if err != nil {
 		t.Fatalf("hardened supplied NewClient: %v", err)
 	}
-	if tr, ok := hardenedSupplied.storageClient.Transport.(*http.Transport); !ok || tr.Proxy != nil {
-		t.Fatal("expected supplied storage transport Proxy to be cleared")
+	if tr, ok := hardenedSupplied.storageClient.Transport.(*http.Transport); !ok || tr.Proxy != nil || tr.DialTLSContext != nil || tr.DialTLS != nil {
+		t.Fatal("expected supplied storage transport Proxy and DialTLS hooks to be cleared")
+	}
+	customDialTLS := &http.Client{Transport: &http.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) { return nil, errors.New("custom") },
+	}}
+	if _, err := NewClient(ClientConfig{
+		TokenSource:       ts,
+		HTTPClient:        canvasSrv.Client(),
+		StorageHTTPClient: customDialTLS,
+	}); err == nil {
+		t.Fatal("expected custom DialTLSContext on StorageHTTPClient to be rejected when AllowPrivateStorage=false")
 	}
 	buf.Reset()
 	if _, err := hardenedSupplied.DownloadFile(context.Background(), 55, &buf); err == nil {
@@ -334,8 +345,8 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 		case "/api/v1/courses/13/files":
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-early-413","file_param":"file","upload_params":{"k":"v"}}`))
 		case "/api/v1/files/confirm/777":
-			if r.Method != http.MethodGet {
-				http.Error(w, "confirm must be GET", http.StatusMethodNotAllowed)
+			if r.Method != http.MethodPost || r.ContentLength != 0 {
+				http.Error(w, "confirm must be POST Content-Length: 0", http.StatusMethodNotAllowed)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 777, "display_name": `hw"1.pdf`})
@@ -685,8 +696,136 @@ func TestWrappedPooledTransportCannotReplayConfirmationGET(t *testing.T) {
 		t.Fatal("expected confirmation error after dropped connection")
 	}
 	if got := confirmHits.Load(); got != 1 {
-		t.Fatalf("wrapped pooled transport replayed confirmation GET %d times (want 1)", got)
+		t.Fatalf("wrapped pooled transport replayed confirmation %d times (want 1)", got)
 	}
+}
+
+func TestUploadCancellationDoesNotHangOnStalledReader(t *testing.T) {
+	t.Parallel()
+
+	startedRead := make(chan struct{})
+	releaseReader := make(chan struct{})
+	t.Cleanup(func() { close(releaseReader) })
+
+	canvasSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"upload_url":"https://storage.example.test/put","upload_params":{"k":"v"}}`))
+	}))
+	defer canvasSrv.Close()
+
+	// Simulate an HTTP/2-like transport where a writer goroutine remains blocked in req.Body.Read
+	// when RoundTrip returns context.Canceled (previously deadlocked on exactSizeReader.mu in loadErr).
+	stalledStorageClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			go func() {
+				buf := make([]byte, 256)
+				for {
+					if _, err := req.Body.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+			<-startedRead
+			return nil, context.Canceled
+		}),
+	}
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	ts, _ := NewTokenSource(TokenSourceConfig{
+		Store: NewMemoryStore(Session{
+			BaseURL:  canvasSrv.URL,
+			ClientID: "cid",
+			UserID:   1,
+			Token:    Token{AccessToken: "tok", RefreshToken: "ref", Expiry: now.Add(time.Hour)},
+		}),
+		Now: func() time.Time { return now },
+	})
+	client, err := NewClient(ClientConfig{
+		TokenSource:         ts,
+		HTTPClient:          canvasSrv.Client(),
+		StorageHTTPClient:   stalledStorageClient,
+		AllowPrivateStorage: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Upload(context.Background(), UploadRequest{
+			InitPath: SelfFilesUploadPath(),
+			Name:     "stalled.bin",
+			Size:     100,
+			Body:     &channelBlockingReader{started: startedRead, ch: releaseReader},
+		})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancellation error on stalled reader")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Upload hung waiting on stalled reader after transport cancellation")
+	}
+}
+
+func TestDownload401RefreshRejectsSameOriginAccountSwitch(t *testing.T) {
+	t.Parallel()
+
+	var downloadHits atomic.Int32
+	canvasSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/files/55":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   55,
+				"size": 2,
+				"url":  "https://" + r.Host + "/files/55/download",
+			})
+		case "/files/55/download":
+			downloadHits.Add(1)
+			http.Error(w, `{}`, http.StatusUnauthorized)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer canvasSrv.Close()
+
+	switchingSource := &swapOriginOnRefreshSource{
+		initial: AuthSnapshot{BaseURL: canvasSrv.URL, ClientID: "cid", UserID: 111, AccessToken: "u1-stale"},
+		after:   AuthSnapshot{BaseURL: canvasSrv.URL, ClientID: "cid", UserID: 222, AccessToken: "u2-fresh"},
+	}
+	client, err := NewClient(ClientConfig{
+		TokenSource:         switchingSource,
+		HTTPClient:          canvasSrv.Client(),
+		AllowPrivateStorage: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err := client.DownloadFile(context.Background(), 55, &buf); err == nil {
+		t.Fatal("expected error when 401 refresh switched to another user on same origin")
+	}
+	if downloadHits.Load() != 1 {
+		t.Fatalf("retried download under switched account (%d hits)", downloadHits.Load())
+	}
+}
+
+type channelBlockingReader struct {
+	started chan struct{}
+	ch      <-chan struct{}
+}
+
+func (r *channelBlockingReader) Read([]byte) (int, error) {
+	if r.started != nil {
+		select {
+		case <-r.started:
+		default:
+			close(r.started)
+		}
+	}
+	<-r.ch
+	return 0, io.EOF
 }
 
 type zeroThenExtraReader struct {

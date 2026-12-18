@@ -217,12 +217,17 @@ func (c *Client) doCanvasURL(
 				return nil, refreshErr
 			}
 			newOrigin, err := normalizeOrigin(newSnap.BaseURL, c.allowInsecure)
-			if err != nil || newOrigin != snap.BaseURL {
+			if err != nil {
 				return nil, errors.New("canvasauth: session origin changed during token refresh")
+			}
+			newSnap.BaseURL = newOrigin
+			if !sameAccountOrigin(snap, newSnap) {
+				return nil, errors.New("canvasauth: session origin or account changed during token refresh")
 			}
 			if newSnap.AccessToken == "" {
 				return nil, ErrNotLoggedIn
 			}
+			snap = newSnap
 			token = newSnap.AccessToken
 			continue
 		}
