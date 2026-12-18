@@ -12,11 +12,13 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -97,37 +99,56 @@ func SanitizeFilename(name string) (string, error) {
 
 // buildStorageHTTPClient builds a strictly separate, cookie-free, credential-free HTTP client
 // for external storage origins (S3 / CDN). It NEVER inherits ClientConfig.HTTPClient's Transport
-// (which may wrap OAuth credentials) and by default blocks private/loopback/link-local IPs at dial time.
-func buildStorageHTTPClient(supplied *http.Client, allowPrivate bool) *http.Client {
-	if supplied != nil {
-		cp := *supplied
-		cp.Jar = nil
-		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
+// (which may wrap OAuth credentials), disables environment proxies when enforcing public IPs,
+// and blocks private/loopback/link-local IPs at dial time unless allowPrivate is true.
+func buildStorageHTTPClient(supplied *http.Client, allowPrivate bool) (*http.Client, error) {
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	newHardenedTransport := func(base *http.Transport) *http.Transport {
+		var tr *http.Transport
+		if base != nil {
+			tr = base.Clone()
+		} else if def, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = def.Clone()
+		} else {
+			tr = &http.Transport{}
 		}
-		return &cp
+		if !allowPrivate {
+			// Clear Proxy so environment HTTP_PROXY/HTTPS_PROXY cannot bypass dial-time destination IP checks.
+			tr.Proxy = nil
+			dialer := &net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}
+			tr.DialContext = safePublicDialContext(dialer)
+		}
+		return tr
 	}
 
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{}
+	if supplied == nil {
+		return &http.Client{
+			Transport:     newHardenedTransport(nil),
+			Timeout:       5 * time.Minute,
+			CheckRedirect: noRedirect,
+		}, nil
 	}
-	if !allowPrivate {
-		dialer := &net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}
-		tr.DialContext = safePublicDialContext(dialer)
+
+	cp := *supplied
+	cp.Jar = nil
+	cp.CheckRedirect = noRedirect
+	if allowPrivate {
+		return &cp, nil
 	}
-	return &http.Client{
-		Transport: tr,
-		Timeout:   5 * time.Minute,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	switch tr := cp.Transport.(type) {
+	case nil:
+		cp.Transport = newHardenedTransport(nil)
+	case *http.Transport:
+		cp.Transport = newHardenedTransport(tr)
+	default:
+		return nil, errors.New("canvasauth: custom StorageHTTPClient.Transport cannot enforce dial-time public IP checks unless AllowPrivateStorage is enabled")
 	}
+	return &cp, nil
 }
 
 func safePublicDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -244,9 +265,16 @@ func (c *Client) doCanvasDownloadHop(ctx context.Context, targetURL string, snap
 	return nil, errors.New("canvasauth: exhausted download attempts")
 }
 
+// fileMetadataRaw distinguishes an explicit "size": 0 from an omitted size field.
+type fileMetadataRaw struct {
+	File
+	ExplicitSize *int64 `json:"size"`
+}
+
 // DownloadFile fetches file metadata from Canvas and streams the full file contents into dst.
 // Canvas credentials are never forwarded to redirected external storage origins (S3 / CDN),
-// and the downloaded byte count is verified against Canvas metadata when size is known.
+// and the downloaded byte count is verified against Canvas metadata whenever size is reported
+// (including explicit zero-byte files).
 func (c *Client) DownloadFile(ctx context.Context, fileID int64, dst io.Writer) (DownloadMeta, error) {
 	if dst == nil {
 		return DownloadMeta{}, errors.New("canvasauth: destination writer is required")
@@ -255,7 +283,7 @@ func (c *Client) DownloadFile(ctx context.Context, fileID int64, dst io.Writer) 
 	if err != nil {
 		return DownloadMeta{}, err
 	}
-	f, err := c.getFileWithOrigin(ctx, fileID, snap.BaseURL)
+	f, err := c.getFileMetaPinned(ctx, fileID, &snap)
 	if err != nil {
 		return DownloadMeta{}, err
 	}
@@ -265,12 +293,12 @@ func (c *Client) DownloadFile(ctx context.Context, fileID int64, dst io.Writer) 
 		targetURL = fmt.Sprintf("%s/files/%d/download?download_frd=1", snap.BaseURL, fileID)
 	}
 
-	meta, err := c.downloadURLWithOrigin(ctx, targetURL, dst, snap.BaseURL)
+	meta, err := c.downloadURLPinned(ctx, targetURL, dst, &snap)
 	if err != nil {
 		return meta, err
 	}
-	if f.Size > 0 && meta.BytesWritten != f.Size {
-		return meta, fmt.Errorf("canvasauth: incomplete download: wrote %d bytes, expected %d", meta.BytesWritten, f.Size)
+	if f.ExplicitSize != nil && *f.ExplicitSize >= 0 && meta.BytesWritten != *f.ExplicitSize {
+		return meta, fmt.Errorf("canvasauth: incomplete download: wrote %d bytes, expected %d", meta.BytesWritten, *f.ExplicitSize)
 	}
 	meta.FileID = f.ID
 	if f.DisplayName != "" {
@@ -284,31 +312,31 @@ func (c *Client) DownloadFile(ctx context.Context, fileID int64, dst io.Writer) 
 	return meta, nil
 }
 
-func (c *Client) getFileWithOrigin(ctx context.Context, fileID int64, expectedOrigin string) (File, error) {
+func (c *Client) getFileMetaPinned(ctx context.Context, fileID int64, pinned *AuthSnapshot) (fileMetadataRaw, error) {
 	if fileID <= 0 {
-		return File{}, errors.New("canvasauth: fileID must be positive")
+		return fileMetadataRaw{}, errors.New("canvasauth: fileID must be positive")
 	}
-	snap, err := c.acquireSnapshotForOrigin(ctx, expectedOrigin)
+	snap, err := c.acquireSnapshotMatching(ctx, pinned)
 	if err != nil {
-		return File{}, err
+		return fileMetadataRaw{}, err
 	}
 	path := fmt.Sprintf("/api/v1/files/%d", fileID)
 	fullURL, cleanPath, err := buildAPIURL(snap.BaseURL, path, nil)
 	if err != nil {
-		return File{}, err
+		return fileMetadataRaw{}, err
 	}
 	resp, err := c.doCanvasURL(ctx, http.MethodGet, fullURL, cleanPath, snap, "", nil, true, false)
 	if err != nil {
-		return File{}, err
+		return fileMetadataRaw{}, err
 	}
 	raw, _, readErr := c.readBoundedJSON(resp.Body)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return File{}, readErr
+		return fileMetadataRaw{}, readErr
 	}
-	var f File
+	var f fileMetadataRaw
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return File{}, errors.New("canvasauth: failed to decode file metadata")
+		return fileMetadataRaw{}, errors.New("canvasauth: failed to decode file metadata")
 	}
 	return f, nil
 }
@@ -319,10 +347,10 @@ func (c *Client) getFileWithOrigin(ctx context.Context, fileID int64, expectedOr
 // and once a hop leaves the Canvas origin onto external storage, Canvas credentials are never
 // attached on that hop or any subsequent hop.
 func (c *Client) DownloadURL(ctx context.Context, rawURL string, dst io.Writer) (DownloadMeta, error) {
-	return c.downloadURLWithOrigin(ctx, rawURL, dst, "")
+	return c.downloadURLPinned(ctx, rawURL, dst, nil)
 }
 
-func (c *Client) downloadURLWithOrigin(ctx context.Context, rawURL string, dst io.Writer, expectedOrigin string) (DownloadMeta, error) {
+func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Writer, pinned *AuthSnapshot) (DownloadMeta, error) {
 	if dst == nil {
 		return DownloadMeta{}, errors.New("canvasauth: destination writer is required")
 	}
@@ -331,7 +359,7 @@ func (c *Client) downloadURLWithOrigin(ctx context.Context, rawURL string, dst i
 		return DownloadMeta{}, errors.New("canvasauth: invalid download URL")
 	}
 
-	snap, err := c.acquireSnapshotForOrigin(ctx, expectedOrigin)
+	snap, err := c.acquireSnapshotMatching(ctx, pinned)
 	if err != nil {
 		return DownloadMeta{}, err
 	}
@@ -436,16 +464,28 @@ func (c *Client) downloadURLWithOrigin(ctx context.Context, rawURL string, dst i
 	return DownloadMeta{}, errors.New("canvasauth: download exceeded redirect limit")
 }
 
-// acquireSnapshotForOrigin obtains a session snapshot and enforces expectedOrigin when non-empty.
-func (c *Client) acquireSnapshotForOrigin(ctx context.Context, expectedOrigin string) (AuthSnapshot, error) {
+// acquireSnapshotMatching obtains a session snapshot and enforces that both the Canvas origin
+// and the authenticated account identity match pinned (when non-nil).
+func (c *Client) acquireSnapshotMatching(ctx context.Context, pinned *AuthSnapshot) (AuthSnapshot, error) {
 	snap, err := c.acquireSnapshot(ctx)
 	if err != nil {
 		return AuthSnapshot{}, err
 	}
-	if expectedOrigin != "" && snap.BaseURL != expectedOrigin {
-		return AuthSnapshot{}, errors.New("canvasauth: session origin changed mid-operation")
+	if pinned != nil && !sameSessionIdentity(*pinned, snap) {
+		return AuthSnapshot{}, errors.New("canvasauth: session origin or account changed mid-operation")
 	}
 	return snap, nil
+}
+
+func sameSessionIdentity(a, b AuthSnapshot) bool {
+	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID || a.UserID != b.UserID {
+		return false
+	}
+	// When UserID is unknown (0), require the same bearer token to prevent silent same-origin account switches.
+	if a.UserID == 0 && a.AccessToken != b.AccessToken {
+		return false
+	}
+	return true
 }
 
 // paramPair preserves exact JSON key order for S3/InstFS pre-signed multipart uploads.
@@ -516,10 +556,10 @@ type uploadInitResponse struct {
 //     and the file part strictly last (exact Content-Length, no redirects, no replay).
 //  3. Finalize on the Canvas origin (one-shot authenticated GET on 3xx Location, or decode File on 201/200).
 func (c *Client) Upload(ctx context.Context, req UploadRequest) (File, error) {
-	return c.uploadWithOrigin(ctx, req, "")
+	return c.uploadPinned(ctx, req, nil)
 }
 
-func (c *Client) uploadWithOrigin(ctx context.Context, req UploadRequest, expectedOrigin string) (File, error) {
+func (c *Client) uploadPinned(ctx context.Context, req UploadRequest, pinned *AuthSnapshot) (File, error) {
 	if err := validateRelativePath(req.InitPath); err != nil {
 		return File{}, err
 	}
@@ -545,7 +585,7 @@ func (c *Client) uploadWithOrigin(ctx context.Context, req UploadRequest, expect
 	}
 
 	// Step 1: Initiate upload on Canvas (POST, never retried).
-	snap, err := c.acquireSnapshotForOrigin(ctx, expectedOrigin)
+	snap, err := c.acquireSnapshotMatching(ctx, pinned)
 	if err != nil {
 		return File{}, err
 	}
@@ -612,7 +652,21 @@ func (c *Client) uploadWithOrigin(ctx context.Context, req UploadRequest, expect
 	stream := io.MultiReader(bytes.NewReader(prefix), exactBody, suffixReader)
 	totalLen := int64(len(prefix)) + req.Size + int64(len(suffix))
 
-	uploadReq, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadU.String(), stream)
+	// Track wire-level request-write completion via httptrace so early HTTP/2 201 responses
+	// that interrupt body writes cannot be mistaken for complete uploads.
+	var wroteDone atomic.Bool
+	var wroteErr atomic.Pointer[error]
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err != nil {
+				e := info.Err
+				wroteErr.Store(&e)
+			}
+			wroteDone.Store(true)
+		},
+	})
+
+	uploadReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, uploadU.String(), stream)
 	if err != nil {
 		return File{}, errors.New("canvasauth: failed to construct storage upload request")
 	}
@@ -622,8 +676,8 @@ func (c *Client) uploadWithOrigin(ctx context.Context, req UploadRequest, expect
 
 	storageResp, err := c.storageClient.Do(uploadReq)
 	if err != nil {
-		if exactBody.err != nil {
-			return File{}, exactBody.err
+		if readerErr := exactBody.loadErr(); readerErr != nil {
+			return File{}, readerErr
 		}
 		return File{}, fmt.Errorf("canvasauth: storage upload failed: %w", sanitizeTransportErr(err))
 	}
@@ -633,13 +687,33 @@ func (c *Client) uploadWithOrigin(ctx context.Context, req UploadRequest, expect
 	storageRaw, _, storageReadErr := readBoundedJSONWithLimit(storageResp.Body, c.maxResponseBytes)
 	_ = storageResp.Body.Close()
 
-	// Verify the entire upload body + closing multipart boundary reached EOF before accepting success
-	// (prevents early HTTP/2 201 or short/oversized readers from masking truncated uploads).
+	// Surface storage HTTP error responses (4xx/5xx) before checking stream completion
+	// so early rejections (e.g. 413 Payload Too Large, 403 Forbidden) preserve their HTTP status.
+	if storageStatus < 200 || storageStatus >= 400 {
+		return File{}, &APIError{
+			Method:    http.MethodPost,
+			Path:      "/files/upload",
+			Status:    storageStatus,
+			RequestID: storageReqID,
+			Message:   http.StatusText(storageStatus),
+		}
+	}
+
+	// Verify the entire upload body + closing multipart boundary reached EOF AND finished writing on the wire
+	// before accepting 2xx or confirming 3xx (prevents early HTTP/2 201 from masking truncated uploads).
 	if err := exactBody.verifyComplete(); err != nil {
 		return File{}, err
 	}
 	if !suffixReader.completed.Load() {
 		return File{}, errors.New("canvasauth: upload terminated before multipart framing completed")
+	}
+	if errPtr := wroteErr.Load(); errPtr != nil {
+		return File{}, fmt.Errorf("canvasauth: storage upload write interrupted: %w", sanitizeTransportErr(*errPtr))
+	}
+	if c.storageClient.Transport == nil || isStdlibTransport(c.storageClient.Transport) {
+		if !wroteDone.Load() {
+			return File{}, errors.New("canvasauth: storage server responded before upload write completed")
+		}
 	}
 
 	// Step 3: Finalize upload.
@@ -672,6 +746,11 @@ func (c *Client) uploadWithOrigin(ctx context.Context, req UploadRequest, expect
 	}
 }
 
+func isStdlibTransport(rt http.RoundTripper) bool {
+	_, ok := rt.(*http.Transport)
+	return ok
+}
+
 func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap AuthSnapshot, canvasBaseU, uploadU *url.URL, rawLoc string) (File, error) {
 	ref, err := url.Parse(rawLoc)
 	if err != nil || ref.User != nil {
@@ -692,10 +771,25 @@ func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap AuthSnapshot, c
 		return File{}, errors.New("canvasauth: upload confirmation URL contains unsafe path segments")
 	}
 
-	// Canvas upload confirmation GET finalizes the file (mutating). Use a one-shot connection
-	// (no keep-alive reuse, no automatic net/http retry, no 401 retry) so a lost response after
-	// server commit cannot replay the confirmation request.
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, confirmU.String(), nil)
+	// Canvas upload confirmation GET finalizes the file (mutating). Use BOTH DisableKeepAlives
+	// on *http.Transport AND an httptrace cancel-on-second-GetConn guard so even a custom wrapped
+	// pooled HTTP/1.1 RoundTripper can never transparently replay the confirmation GET.
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	var wroteOnce atomic.Bool
+	traceCtx := httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			wroteOnce.Store(true)
+		},
+		GetConn: func(string) {
+			if wroteOnce.Load() {
+				cancelReq()
+			}
+		},
+	})
+
+	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, confirmU.String(), nil)
 	if err != nil {
 		return File{}, errors.New("canvasauth: failed to construct upload confirmation request")
 	}
@@ -805,8 +899,9 @@ func randomBoundary() (string, error) {
 }
 
 // exactSizeReader ensures the upload stream yields exactly want bytes followed by real EOF
-// so truncated, oversized, or early-terminated uploads can never report false success.
+// with mutex-guarded state so concurrent HTTP/2 transport goroutines cannot race on cancellation.
 type exactSizeReader struct {
+	mu     sync.Mutex
 	r      io.Reader
 	want   int64
 	read   int64
@@ -815,6 +910,9 @@ type exactSizeReader struct {
 }
 
 func (e *exactSizeReader) Read(p []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	rem := e.want - e.read
 	if rem == 0 {
 		var extra [1]byte
@@ -855,7 +953,15 @@ func (e *exactSizeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (e *exactSizeReader) loadErr() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.err
+}
+
 func (e *exactSizeReader) verifyComplete() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.err != nil {
 		return e.err
 	}

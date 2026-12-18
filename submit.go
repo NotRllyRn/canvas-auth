@@ -29,10 +29,10 @@ type SubmitRequest struct {
 // SubmitAssignment creates an assignment submission on Canvas.
 // Submissions are non-idempotent POST writes and are never automatically retried on 401 or timeout.
 func (c *Client) SubmitAssignment(ctx context.Context, courseID, assignmentID int64, req SubmitRequest) (Submission, error) {
-	return c.submitAssignmentWithOrigin(ctx, courseID, assignmentID, req, "")
+	return c.submitAssignmentPinned(ctx, courseID, assignmentID, req, nil)
 }
 
-func (c *Client) submitAssignmentWithOrigin(ctx context.Context, courseID, assignmentID int64, req SubmitRequest, expectedOrigin string) (Submission, error) {
+func (c *Client) submitAssignmentPinned(ctx context.Context, courseID, assignmentID int64, req SubmitRequest, pinned *AuthSnapshot) (Submission, error) {
 	if courseID <= 0 || assignmentID <= 0 {
 		return Submission{}, errors.New("canvasauth: courseID and assignmentID must be positive")
 	}
@@ -71,7 +71,7 @@ func (c *Client) submitAssignmentWithOrigin(ctx context.Context, courseID, assig
 		form.Set("comment[text_comment]", req.Comment)
 	}
 
-	snap, err := c.acquireSnapshotForOrigin(ctx, expectedOrigin)
+	snap, err := c.acquireSnapshotMatching(ctx, pinned)
 	if err != nil {
 		return Submission{}, err
 	}
@@ -99,7 +99,7 @@ func (c *Client) submitAssignmentWithOrigin(ctx context.Context, courseID, assig
 
 // UploadAndSubmitFiles uploads each file to the assignment's submission upload endpoint
 // and then submits all resulting file IDs in one online_upload submission, pinning the
-// entire multi-step operation to the exact same Canvas origin.
+// entire multi-step operation to the exact same Canvas origin and account identity.
 // Any files already uploaded before a failure are returned alongside the error so callers
 // can reuse their IDs without re-uploading.
 func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentID int64, files []UploadRequest, comment string) (Submission, []File, error) {
@@ -114,13 +114,12 @@ func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentI
 	if err != nil {
 		return Submission{}, nil, err
 	}
-	pinnedOrigin := initialSnap.BaseURL
 
 	uploaded := make([]File, 0, len(files))
 	ids := make([]int64, 0, len(files))
 	for _, fReq := range files {
 		fReq.InitPath = initPath
-		f, err := c.uploadWithOrigin(ctx, fReq, pinnedOrigin)
+		f, err := c.uploadPinned(ctx, fReq, &initialSnap)
 		if err != nil {
 			return Submission{}, uploaded, err
 		}
@@ -128,11 +127,11 @@ func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentI
 		ids = append(ids, f.ID)
 	}
 
-	sub, err := c.submitAssignmentWithOrigin(ctx, courseID, assignmentID, SubmitRequest{
+	sub, err := c.submitAssignmentPinned(ctx, courseID, assignmentID, SubmitRequest{
 		SubmissionType: SubmissionOnlineUpload,
 		FileIDs:        ids,
 		Comment:        comment,
-	}, pinnedOrigin)
+	}, &initialSnap)
 	if err != nil {
 		return Submission{}, uploaded, err
 	}

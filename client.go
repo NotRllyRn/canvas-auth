@@ -103,11 +103,16 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		maxItems = defaultMaxPaginateItems
 	}
 
+	storageHC, err := buildStorageHTTPClient(cfg.StorageHTTPClient, cfg.AllowPrivateStorage)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Client{
 		tokens:              cfg.TokenSource,
 		pinnedBaseURL:       pinned,
 		httpClient:          hc,
-		storageClient:       buildStorageHTTPClient(cfg.StorageHTTPClient, cfg.AllowPrivateStorage),
+		storageClient:       storageHC,
 		userAgent:           ua,
 		perPage:             perPage,
 		maxPages:            maxPages,

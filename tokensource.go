@@ -16,15 +16,19 @@ const (
 	defaultRefreshTimeout = 30 * time.Second
 )
 
-// AuthSnapshot pairs a normalized Canvas origin with the bearer token issued for that exact origin.
+// AuthSnapshot pairs a normalized Canvas origin and account identity with the bearer token
+// issued for that exact session.
 type AuthSnapshot struct {
 	BaseURL     string
+	ClientID    string
+	UserID      int64
 	AccessToken string
 }
 
 // String redacts the bearer token.
 func (s AuthSnapshot) String() string {
-	return fmt.Sprintf("AuthSnapshot{base_url=%q, access_token=%s}", s.BaseURL, redactPresence(s.AccessToken))
+	return fmt.Sprintf("AuthSnapshot{base_url=%q, client_id=%q, user_id=%d, access_token=%s}",
+		s.BaseURL, s.ClientID, s.UserID, redactPresence(s.AccessToken))
 }
 
 // GoString redacts the bearer token for %#v formatting.
@@ -156,7 +160,12 @@ func (ts *RefreshingTokenSource) Snapshot(ctx context.Context) (AuthSnapshot, er
 			return AuthSnapshot{}, err
 		}
 		if sess.Token.Valid(ts.now(), ts.skew) {
-			return AuthSnapshot{BaseURL: norm, AccessToken: sess.Token.AccessToken}, nil
+			return AuthSnapshot{
+				BaseURL:     norm,
+				ClientID:    sess.ClientID,
+				UserID:      sess.UserID,
+				AccessToken: sess.Token.AccessToken,
+			}, nil
 		}
 	}
 
@@ -282,7 +291,12 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		// produced a valid token different from rejectedToken.
 		if s.Token.Valid(ts.now(), ts.skew) &&
 			(rejectedToken == "" || s.Token.AccessToken != rejectedToken) {
-			finalSnap = AuthSnapshot{BaseURL: s.BaseURL, AccessToken: s.Token.AccessToken}
+			finalSnap = AuthSnapshot{
+				BaseURL:     s.BaseURL,
+				ClientID:    s.ClientID,
+				UserID:      s.UserID,
+				AccessToken: s.Token.AccessToken,
+			}
 			return nil
 		}
 
@@ -295,7 +309,12 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		rotated = &cp
 		rotatedPrevRefresh = durableRefresh
 		rotatedPrevAccess = durableAccess
-		finalSnap = AuthSnapshot{BaseURL: refreshed.BaseURL, AccessToken: refreshed.Token.AccessToken}
+		finalSnap = AuthSnapshot{
+			BaseURL:     refreshed.BaseURL,
+			ClientID:    refreshed.ClientID,
+			UserID:      refreshed.UserID,
+			AccessToken: refreshed.Token.AccessToken,
+		}
 		return nil
 	})
 	if err != nil {
