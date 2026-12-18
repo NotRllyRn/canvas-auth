@@ -32,11 +32,10 @@ type usageError struct {
 func (e usageError) Error() string { return e.msg }
 
 type app struct {
-	stdin        io.Reader
-	stdout       io.Writer
-	stderr       io.Writer
-	stdoutIsPipe bool
-	getenv       func(string) string
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+	getenv func(string) string
 
 	// Overridable in tests to point at local TLS httptest servers.
 	newOAuth       func() *canvasauth.OAuthClient
@@ -44,25 +43,13 @@ type app struct {
 	defaultStoreFn func() (string, error)
 }
 
-func isPipeFile(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (fi.Mode() & os.ModeNamedPipe) != 0
-}
-
 func newDefaultApp() *app {
 	return &app{
-		stdin:        os.Stdin,
-		stdout:       os.Stdout,
-		stderr:       os.Stderr,
-		stdoutIsPipe: isPipeFile(os.Stdout),
-		getenv:       os.Getenv,
-		newOAuth:     func() *canvasauth.OAuthClient { return &canvasauth.OAuthClient{} },
+		stdin:    os.Stdin,
+		stdout:   os.Stdout,
+		stderr:   os.Stderr,
+		getenv:   os.Getenv,
+		newOAuth: func() *canvasauth.OAuthClient { return &canvasauth.OAuthClient{} },
 		newClient: func(ts canvasauth.SnapshotTokenSource, baseURL string) (*canvasauth.Client, error) {
 			return canvasauth.NewClient(canvasauth.ClientConfig{
 				TokenSource: ts,
@@ -305,8 +292,8 @@ Global flags (before subcommand):
 Commands:
   login             authenticate via Canvas mobile or custom OAuth2 browser link
   status            show configured origin, user, and token expiry (no secrets)
-  bundle            export CANVAS_AUTH_BUNDLE for CI secrets (pipe or --out)
-  token             print a valid access token for other tools (pipe only)
+  bundle            export CANVAS_AUTH_BUNDLE for CI secrets (--out PATH or --unsafe-stdout)
+  token             print a valid access token for other tools (requires --unsafe-stdout)
   whoami            print authenticated Canvas user JSON
   api               call any Canvas REST endpoint (supports --all pagination)
   graphql           execute a /api/graphql query

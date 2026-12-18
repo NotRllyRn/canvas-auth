@@ -2,10 +2,10 @@
 
 ## Exporting a Single CI Secret
 
-After running `canvas-auth login --domain canvas.example.edu` locally, pipe the versioned bundle directly into your secret store (stdout refuses interactive terminals by default):
+After running `canvas-auth login --domain canvas.example.edu` locally, export the versioned bundle directly into your secret store (`--unsafe-stdout` is required explicitly so secrets are never accidentally logged in terminals, files, or CI step logs):
 
 ```bash
-canvas-auth bundle | gh secret set CANVAS_AUTH_BUNDLE
+canvas-auth bundle --unsafe-stdout | gh secret set CANVAS_AUTH_BUNDLE
 ```
 
 ## GitHub Actions Example

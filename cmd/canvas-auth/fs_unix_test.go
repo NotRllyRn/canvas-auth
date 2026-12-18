@@ -52,32 +52,8 @@ func TestOpenRegularNoFollowRejectsFIFOAndSymlinkDotDot(t *testing.T) {
 	if err := os.Symlink(outside, symDir); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	// Must reject raw symlink component even when followed by "..".
 	if f, _, err := openRegularFileNoFollow(symDir+string(filepath.Separator)+".."+string(filepath.Separator)+"real.txt", false); err == nil {
 		_ = f.Close()
 		t.Fatalf("expected symlink/.. traversal to be rejected")
-	}
-}
-
-func TestIsPipeFileDistinguishesPipesFromLogFiles(t *testing.T) {
-	t.Parallel()
-
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	defer func() { _ = r.Close(); _ = w.Close() }()
-	if !isPipeFile(w) {
-		t.Fatalf("expected pipe writer to be detected as pipe")
-	}
-
-	logFile := filepath.Join(t.TempDir(), "output.log")
-	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatalf("open logFile: %v", err)
-	}
-	defer func() { _ = f.Close() }()
-	if isPipeFile(f) {
-		t.Fatalf("regular 0644 log file must NOT be treated as a safe pipe")
 	}
 }

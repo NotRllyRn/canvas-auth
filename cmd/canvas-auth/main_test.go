@@ -151,14 +151,13 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	storePath := filepath.Join(tmpDir, "creds.json")
 	env := map[string]string{}
 
-	makeApp := func(stdin io.Reader, isPipe bool) (*app, *bytes.Buffer, *bytes.Buffer) {
+	makeApp := func(stdin io.Reader) (*app, *bytes.Buffer, *bytes.Buffer) {
 		var out, errBuf bytes.Buffer
 		return &app{
-			stdin:        stdin,
-			stdout:       &out,
-			stderr:       &errBuf,
-			stdoutIsPipe: isPipe,
-			getenv:       func(k string) string { return env[k] },
+			stdin:  stdin,
+			stdout: &out,
+			stderr: &errBuf,
+			getenv: func(k string) string { return env[k] },
 			newOAuth: func() *canvasauth.OAuthClient {
 				return &canvasauth.OAuthClient{
 					HTTPClient: muxClient,
@@ -179,20 +178,20 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	}
 
 	// 1) Unauthenticated status exits 3.
-	a, _, _ := makeApp(strings.NewReader(""), false)
+	a, _, _ := makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"status"}); code != exitAuth {
 		t.Fatalf("unauthenticated status exit=%d, want %d", code, exitAuth)
 	}
 
 	// 2) Unknown subcommand flag exits 2 (usage), not 1 (runtime).
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"courses", "--bogus-flag"}); code != exitUsage {
 		t.Fatalf("unknown subcommand flag exit=%d, want %d", code, exitUsage)
 	}
 
-	// 3) P0: Origin pinning on login rejects BEFORE exchanging the OAuth code.
+	// 3) Origin pinning on login rejects BEFORE exchanging the OAuth code.
 	beforeExchanges := tokenExchanges.Load()
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"--base-url", "https://wrong.example.edu", "login", "--domain", "canvas.example.edu", "--raw-code", "code-never-sent"}); code != exitRuntime {
 		t.Fatalf("mismatched login --base-url exit=%d, want %d", code, exitRuntime)
 	}
@@ -200,8 +199,8 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		t.Fatalf("login sent token exchange despite --base-url mismatch")
 	}
 
-	// 4) P1: Two-step login (--print-url then --state + --callback) works cleanly.
-	a, out, errBuf := makeApp(strings.NewReader(""), false)
+	// 4) Two-step login (--print-url then --state + --callback) works cleanly.
+	a, out, errBuf := makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"login", "--domain", "canvas.example.edu", "--print-url"}); code != exitOK {
 		t.Fatalf("login --print-url exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -213,14 +212,12 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &printResp); err != nil || printResp.State == "" || printResp.AuthURL == "" {
 		t.Fatalf("invalid --print-url JSON: %s (err=%v)", out.String(), err)
 	}
-	// --callback without --state is rejected with exit 2.
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"login", "--domain", "canvas.example.edu", "--callback", "https://sso.canvaslms.com/canvas/login?code=c1&state=" + printResp.State}); code != exitUsage {
 		t.Fatalf("--callback without --state exit=%d, want %d", code, exitUsage)
 	}
-	// Completing with --state + --callback succeeds and leaks ZERO secrets.
 	cbURL := "https://sso.canvaslms.com/canvas/login?code=code-1&state=" + url.QueryEscape(printResp.State)
-	a, out, errBuf = makeApp(strings.NewReader(""), false)
+	a, out, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"login", "--domain", "canvas.example.edu", "--state", printResp.State, "--callback", cbURL}); code != exitOK {
 		t.Fatalf("login --state --callback exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -230,13 +227,13 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		}
 	}
 
-	// 5) P0: Custom OAuth client secret via --client-secret-env and --client-secret-file (no argv secret).
+	// 5) Custom OAuth client secret via --client-secret-file (0600 enforced, no argv secret).
 	secFile := filepath.Join(tmpDir, "client.secret")
 	if err := os.WriteFile(secFile, []byte("custom-sec\n"), 0o600); err != nil {
 		t.Fatalf("write secFile: %v", err)
 	}
 	customStore := filepath.Join(tmpDir, "custom-creds.json")
-	a, _, errBuf = makeApp(strings.NewReader(""), false)
+	a, _, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"--store", customStore, "login", "--domain", canvasSrv.URL, "--client-id", "custom-cid", "--client-secret-file", secFile, "--raw-code", "c2"}); code != exitOK {
 		t.Fatalf("custom login --client-secret-file exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -244,59 +241,76 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		badSecFile := filepath.Join(tmpDir, "world.secret")
 		_ = os.WriteFile(badSecFile, []byte("x\n"), 0o644)
 		_ = os.Chmod(badSecFile, 0o644)
-		a, _, _ = makeApp(strings.NewReader(""), false)
+		a, _, _ = makeApp(strings.NewReader(""))
 		if code := a.run(context.Background(), []string{"--store", customStore, "login", "--domain", canvasSrv.URL, "--client-id", "custom-cid", "--client-secret-file", badSecFile, "--raw-code", "c2"}); code != exitRuntime {
 			t.Fatalf("permissive --client-secret-file exit=%d, want %d", code, exitRuntime)
 		}
 	}
 
-	// 6) Non-pipe stdout guard refuses bundle & token on TTY or log file without --unsafe-stdout.
-	a, _, _ = makeApp(strings.NewReader(""), false)
-	if code := a.run(context.Background(), []string{"bundle"}); code != exitUsage {
-		t.Fatalf("bundle non-pipe exit=%d, want %d", code, exitUsage)
+	// 6) Secret stdout guard ALWAYS refuses bundle & token without explicit --unsafe-stdout (even in pipes/CI).
+	a, out, _ = makeApp(strings.NewReader(""))
+	if code := a.run(context.Background(), []string{"bundle"}); code != exitUsage || out.Len() != 0 {
+		t.Fatalf("bundle default stdout exit=%d out=%q, want exit %d", code, out.String(), exitUsage)
 	}
-	a, _, _ = makeApp(strings.NewReader(""), false)
-	if code := a.run(context.Background(), []string{"token"}); code != exitUsage {
-		t.Fatalf("token non-pipe exit=%d, want %d", code, exitUsage)
+	a, out, _ = makeApp(strings.NewReader(""))
+	if code := a.run(context.Background(), []string{"token"}); code != exitUsage || out.Len() != 0 {
+		t.Fatalf("token default stdout exit=%d out=%q, want exit %d", code, out.String(), exitUsage)
 	}
-	// Piped stdout succeeds for token.
-	a, out, errBuf = makeApp(strings.NewReader(""), true)
-	if code := a.run(context.Background(), []string{"token"}); code != exitOK || strings.TrimSpace(out.String()) != "SECRET_ACCESS_TOK" {
-		t.Fatalf("token piped exit=%d out=%q stderr=%s", code, out.String(), errBuf.String())
+	a, out, errBuf = makeApp(strings.NewReader(""))
+	if code := a.run(context.Background(), []string{"token", "--unsafe-stdout"}); code != exitOK || strings.TrimSpace(out.String()) != "SECRET_ACCESS_TOK" {
+		t.Fatalf("token --unsafe-stdout exit=%d out=%q stderr=%s", code, out.String(), errBuf.String())
 	}
 
-	// 7) P0: bundle --out refuses overwriting credentials store (direct and via symlink/..),
-	// AND refuses overwriting existing file without --force, AND download --dir --force refuses overwriting store.
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	// 7) bundle --out & download --dir --force refuse overwriting credentials store AND refuse terminal "." segment.
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"bundle", "--out", storePath, "--force"}); code != exitUsage {
 		t.Fatalf("bundle overwriting own store exit=%d, want %d", code, exitUsage)
 	}
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"download", "57", "--dir", tmpDir, "--force"}); code != exitUsage {
 		t.Fatalf("download --dir --force overwriting own store exit=%d, want %d", code, exitUsage)
 	}
-	// Verify storePath is still valid JSON after refused overwrite.
-	a, _, errBuf = makeApp(strings.NewReader(""), false)
+	// Terminal "/." must NOT silently strip "." and overwrite target file.
+	sentinel := filepath.Join(tmpDir, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("KEEP"), 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	a, _, _ = makeApp(strings.NewReader(""))
+	if code := a.run(context.Background(), []string{"bundle", "--out", sentinel + string(filepath.Separator) + ".", "--force"}); code != exitUsage {
+		t.Fatalf("bundle --out file/. --force exit=%d, want %d", code, exitUsage)
+	}
+	if got, _ := os.ReadFile(sentinel); string(got) != "KEEP" {
+		t.Fatalf("sentinel file was overwritten by file/.: %q", string(got))
+	}
+	// Verify storePath is still valid JSON and trimmed --store works consistently.
+	a, _, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"--store", "  " + storePath + "  ", "status"}); code != exitOK {
 		t.Fatalf("trimmed --store status after refused overwrite exit=%d stderr=%s", code, errBuf.String())
 	}
-	bundleOut := filepath.Join(tmpDir, "secrets", "ci.bundle")
-	a, _, errBuf = makeApp(strings.NewReader(""), false)
+
+	bundleDir := filepath.Join(tmpDir, "secrets")
+	bundleOut := filepath.Join(bundleDir, "ci.bundle")
+	a, _, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"bundle", "--out", bundleOut}); code != exitOK {
 		t.Fatalf("bundle --out exit=%d stderr=%s", code, errBuf.String())
 	}
+	// Verify no leftover staging directories remain.
+	entries, err := os.ReadDir(bundleDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "ci.bundle" {
+		t.Fatalf("unexpected leftover entries in bundleDir: %v (err=%v)", entries, err)
+	}
 	// Second export without --force must fail.
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"bundle", "--out", bundleOut}); code != exitRuntime {
 		t.Fatalf("bundle overwrite without --force exit=%d, want %d", code, exitRuntime)
 	}
 	// With --force it succeeds.
-	a, _, errBuf = makeApp(strings.NewReader(""), false)
+	a, _, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"bundle", "--out", bundleOut, "--force"}); code != exitOK {
 		t.Fatalf("bundle --force exit=%d stderr=%s", code, errBuf.String())
 	}
 
-	// 8) P0: Symlinked parent directory and symlinked leaf are rejected for output, upload, and @file.
+	// 8) Symlinked parent directory (including raw uncleaned symdir/.. traversal) and symlinked leaf are rejected.
 	if runtime.GOOS != "windows" {
 		fi, err := os.Stat(bundleOut)
 		if err != nil {
@@ -310,25 +324,32 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		if err := os.Symlink(outsideDir, symDir); err != nil {
 			t.Fatalf("symlink dir: %v", err)
 		}
-		a, _, _ = makeApp(strings.NewReader(""), false)
+		a, _, _ = makeApp(strings.NewReader(""))
 		if code := a.run(context.Background(), []string{"bundle", "--out", filepath.Join(symDir, "escaped.bundle")}); code != exitRuntime {
 			t.Fatalf("bundle via symlinked parent exit=%d, want %d", code, exitRuntime)
+		}
+		// Build raw uncleaned paths (without filepath.Join collapsing "..") to test raw symlink traversal rejection.
+		rawSymDotDotStore := symDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "creds.json"
+		a, _, _ = makeApp(strings.NewReader(""))
+		if code := a.run(context.Background(), []string{"bundle", "--out", rawSymDotDotStore, "--force"}); code == exitOK {
+			t.Fatalf("bundle via raw symdir/../creds.json unexpectedly succeeded")
+		}
+		rawSymDotDotOther := symDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "other.bundle"
+		a, _, _ = makeApp(strings.NewReader(""))
+		if code := a.run(context.Background(), []string{"bundle", "--out", rawSymDotDotOther}); code != exitRuntime {
+			t.Fatalf("bundle via raw symdir/../other.bundle exit=%d, want %d", code, exitRuntime)
 		}
 		symPath := filepath.Join(tmpDir, "sym.bundle")
 		if err := os.Symlink(bundleOut, symPath); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
-		a, _, _ = makeApp(strings.NewReader(""), false)
-		if code := a.run(context.Background(), []string{"bundle", "--out", filepath.Join(symDir, "..", "creds.json"), "--force"}); code == exitOK {
-			t.Fatalf("bundle via symlink/.. overwriting store unexpectedly succeeded")
-		}
-		a, _, _ = makeApp(strings.NewReader(""), false)
+		a, _, _ = makeApp(strings.NewReader(""))
 		if code := a.run(context.Background(), []string{"bundle", "--out", symPath, "--force"}); code != exitRuntime {
 			t.Fatalf("bundle symlink overwrite exit=%d, want %d", code, exitRuntime)
 		}
 	}
 
-	// 9) P0: Expired stored session with mismatched --base-url MUST NOT trigger refresh network call.
+	// 9) Expired stored session with mismatched --base-url MUST NOT trigger refresh network call.
 	expiredStorePath := filepath.Join(tmpDir, "expired-creds.json")
 	expiredStore := canvasauth.NewFileStore(expiredStorePath)
 	if err := expiredStore.Update(context.Background(), func(s *canvasauth.Session) error {
@@ -347,9 +368,9 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		t.Fatalf("seed expired store: %v", err)
 	}
 	beforeExchanges = tokenExchanges.Load()
-	for _, sub := range [][]string{{"token"}, {"whoami"}, {"courses"}} {
+	for _, sub := range [][]string{{"token", "--unsafe-stdout"}, {"whoami"}, {"courses"}} {
 		args := append([]string{"--store", expiredStorePath, "--base-url", "https://wrong.example.edu"}, sub...)
-		a, _, _ = makeApp(strings.NewReader(""), true)
+		a, _, _ = makeApp(strings.NewReader(""))
 		if code := a.run(context.Background(), args); code != exitRuntime {
 			t.Fatalf("expired mismatched --base-url %v exit=%d, want %d", sub, code, exitRuntime)
 		}
@@ -358,7 +379,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		t.Fatalf("refresh fired against mismatched origin despite --base-url pin!")
 	}
 
-	// 10) P1: Expired access-only credentials (no refresh_token, no client_id) exit 3 (exitAuth), not 1.
+	// 10) Expired access-only credentials (no refresh_token, no client_id) exit 3 (exitAuth), not 1.
 	accessOnlyStore := filepath.Join(tmpDir, "access-only.json")
 	if err := canvasauth.NewFileStore(accessOnlyStore).Update(context.Background(), func(s *canvasauth.Session) error {
 		*s = canvasauth.Session{
@@ -372,31 +393,31 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed access-only store: %v", err)
 	}
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"--store", accessOnlyStore, "whoami"}); code != exitAuth {
 		t.Fatalf("expired access-only whoami exit=%d, want %d", code, exitAuth)
 	}
 
-	// 11) Export bundle when piped -> feed into CI env CANVAS_AUTH_BUNDLE.
-	a, out, errBuf = makeApp(strings.NewReader(""), true)
-	if code := a.run(context.Background(), []string{"bundle"}); code != exitOK {
-		t.Fatalf("bundle piped exit=%d stderr=%s", code, errBuf.String())
+	// 11) Export bundle with explicit --unsafe-stdout -> feed into CI env CANVAS_AUTH_BUNDLE.
+	a, out, errBuf = makeApp(strings.NewReader(""))
+	if code := a.run(context.Background(), []string{"bundle", "--unsafe-stdout"}); code != exitOK {
+		t.Fatalf("bundle --unsafe-stdout exit=%d stderr=%s", code, errBuf.String())
 	}
 	bundle := strings.TrimSpace(out.String())
 	env["CANVAS_AUTH_BUNDLE"] = bundle
 
 	// 12) Ambiguous --store + CANVAS_AUTH_BUNDLE AND login with env creds must exit 2.
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"--store", storePath, "status"}); code != exitUsage {
 		t.Fatalf("ambiguous store+env exit=%d, want %d", code, exitUsage)
 	}
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"login", "--domain", "canvas.example.edu", "--raw-code", "c1"}); code != exitUsage {
 		t.Fatalf("login with CANVAS_AUTH_BUNDLE set exit=%d, want %d", code, exitUsage)
 	}
 
 	// 13) Non-interactive CI commands using CANVAS_AUTH_BUNDLE (env store).
-	a, out, errBuf = makeApp(strings.NewReader(""), false)
+	a, out, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"status", "--verify"}); code != exitOK {
 		t.Fatalf("status --verify exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -405,7 +426,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	}
 
 	// 14) Paginated api --all emits compacted NDJSON; malformed JSON fails with exit 1.
-	a, out, errBuf = makeApp(strings.NewReader(""), false)
+	a, out, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"api", "GET", "/api/v1/courses", "--all"}); code != exitOK {
 		t.Fatalf("api --all exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -414,25 +435,25 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		t.Fatalf("expected 2 NDJSON lines, got %d: %s", len(lines), out.String())
 	}
 	badPaginatedJSON.Store(true)
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"api", "GET", "/api/v1/courses", "--all"}); code != exitRuntime {
 		t.Fatalf("api --all malformed JSON exit=%d, want %d", code, exitRuntime)
 	}
 	badPaginatedJSON.Store(false)
 
-	// 15) GraphQL --vars preserves large 64-bit integers without float64 rounding, rejects null, @- works, errors exit 1.
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	// 15) GraphQL --vars preserves large 64-bit integers, rejects null, @- works, errors exit 1.
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"graphql", "--query", "query { x }", "--vars", "null"}); code != exitUsage {
 		t.Fatalf("graphql --vars null exit=%d, want %d", code, exitUsage)
 	}
-	a, out, errBuf = makeApp(strings.NewReader("query($id: ID!) { viewer { name } }"), false)
+	a, out, errBuf = makeApp(strings.NewReader("query($id: ID!) { viewer { name } }"))
 	if code := a.run(context.Background(), []string{"graphql", "--query", "@-", "--vars", `{"id":9007199254740993}`}); code != exitOK {
 		t.Fatalf("graphql @- with big int exit=%d stderr=%s", code, errBuf.String())
 	}
 	if got, _ := lastGraphQLBody.Load().(string); !strings.Contains(got, "9007199254740993") {
 		t.Fatalf("graphql rounded big integer in request body: %s", got)
 	}
-	a, out, _ = makeApp(strings.NewReader(""), false)
+	a, out, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"graphql", "--query", "query fail { x }"}); code != exitRuntime {
 		t.Fatalf("graphql error exit=%d, want %d", code, exitRuntime)
 	}
@@ -440,10 +461,10 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		t.Fatalf("expected GraphQL envelope on stdout, got: %s", out.String())
 	}
 
-	// 16) Atomic download refuses existing file without --force, rejects unsafe remote filename, and rejects symlinked dir.
+	// 16) Atomic download: single metadata call on --dir, refuses overwrite without --force, rejects unsafe filename.
 	dlDir := filepath.Join(tmpDir, "downloads")
 	dlOut := filepath.Join(dlDir, "lecture.pdf")
-	a, out, errBuf = makeApp(strings.NewReader(""), false)
+	a, out, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"download", "55", "--out", dlOut}); code != exitOK {
 		t.Fatalf("download exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -451,60 +472,58 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	if err != nil || string(gotBytes) != "PDF-CONTENT-OK" {
 		t.Fatalf("downloaded file = %q (err=%v)", string(gotBytes), err)
 	}
-	// download --dir into a fresh dir does a single metadata call (single pinned session).
 	dlDir2 := filepath.Join(tmpDir, "downloads-single-meta")
 	metaBefore := file55MetaCalls.Load()
-	a, _, errBuf = makeApp(strings.NewReader(""), false)
+	a, _, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"download", "55", "--dir", dlDir2}); code != exitOK {
 		t.Fatalf("download --dir fresh exit=%d stderr=%s", code, errBuf.String())
 	}
 	if got := file55MetaCalls.Load() - metaBefore; got != 1 {
 		t.Fatalf("download --dir made %d GetFile calls, want 1", got)
 	}
-	// download --dir into existing file without --force must refuse to overwrite!
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"download", "55", "--dir", dlDir}); code != exitRuntime {
 		t.Fatalf("download --dir overwrite without --force exit=%d, want %d", code, exitRuntime)
 	}
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"download", "56", "--dir", filepath.Join(tmpDir, "dir-out")}); code != exitRuntime {
 		t.Fatalf("unsafe filename download --dir exit=%d, want %d", code, exitRuntime)
 	}
 
-	// 17) P1: Invalid explicit --course -1 or --assignment=0 must NOT silently fall back!
+	// 17) Invalid explicit --course -1 or --assignment=0 must NOT silently fall back.
 	hwFile := filepath.Join(tmpDir, "hw.txt")
 	if err := os.WriteFile(hwFile, []byte("my homework"), 0o600); err != nil {
 		t.Fatalf("write hw.txt: %v", err)
 	}
 	env["CANVAS_COURSE_ID"] = "10"
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"submit", "--course", "-1", "--assignment", "20", "--file", hwFile}); code != exitUsage {
 		t.Fatalf("submit --course -1 with CANVAS_COURSE_ID exit=%d, want %d", code, exitUsage)
 	}
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"upload", "--course", "10", "--assignment=0", hwFile}); code != exitUsage {
 		t.Fatalf("upload --assignment=0 exit=%d, want %d", code, exitUsage)
 	}
 	delete(env, "CANVAS_COURSE_ID")
 
-	// 18) P0: Upload and @file reject symlinks (both leaf symlink and symlinked parent).
+	// 18) Upload and @file reject symlinks.
 	if runtime.GOOS != "windows" {
 		symUpload := filepath.Join(tmpDir, "sym-hw.txt")
 		if err := os.Symlink(hwFile, symUpload); err != nil {
 			t.Fatalf("symlink hw: %v", err)
 		}
-		a, _, _ = makeApp(strings.NewReader(""), false)
+		a, _, _ = makeApp(strings.NewReader(""))
 		if code := a.run(context.Background(), []string{"submit", "--course", "10", "--assignment", "20", "--file", symUpload}); code != exitRuntime {
 			t.Fatalf("submit symlink file exit=%d, want %d", code, exitRuntime)
 		}
-		a, _, _ = makeApp(strings.NewReader(""), false)
+		a, _, _ = makeApp(strings.NewReader(""))
 		if code := a.run(context.Background(), []string{"graphql", "--query", "@" + symUpload}); code != exitRuntime {
 			t.Fatalf("graphql @symlink exit=%d, want %d", code, exitRuntime)
 		}
 	}
 
 	// 19) Upload & submit local file end-to-end, plus partial-upload reusable file-ID hint on submit failure.
-	a, out, errBuf = makeApp(strings.NewReader(""), false)
+	a, out, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"submit", "--course", "10", "--assignment", "20", "--file", hwFile}); code != exitOK {
 		t.Fatalf("submit exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -513,7 +532,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	}
 
 	failSubmit.Store(true)
-	a, _, errBuf = makeApp(strings.NewReader(""), false)
+	a, _, errBuf = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"submit", "--course", "10", "--assignment", "20", "--file", hwFile}); code != exitRuntime {
 		t.Fatalf("failed submit exit=%d, want %d", code, exitRuntime)
 	}
@@ -523,17 +542,17 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	failSubmit.Store(false)
 
 	// 20) Invalid --file-id suffix must be rejected as usage error.
-	a, _, _ = makeApp(strings.NewReader(""), false)
+	a, _, _ = makeApp(strings.NewReader(""))
 	if code := a.run(context.Background(), []string{"submit", "--course", "10", "--assignment", "20", "--file-id", "700abc"}); code != exitUsage {
 		t.Fatalf("malformed --file-id exit=%d, want %d", code, exitUsage)
 	}
 
-	// 21) P1: Blocked stdin on @- and interactive login honors context cancellation promptly.
+	// 21) Blocked stdin on @- and interactive login honors context cancellation promptly.
 	prBlock, pwBlock := io.Pipe()
 	t.Cleanup(func() { _ = pwBlock.Close(); _ = prBlock.Close() })
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(40*time.Millisecond, cancel)
-	a, _, _ = makeApp(prBlock, false)
+	a, _, _ = makeApp(prBlock)
 	start := time.Now()
 	if code := a.run(cancelCtx, []string{"graphql", "--query", "@-"}); code != exitRuntime {
 		t.Fatalf("canceled graphql @- exit=%d, want %d", code, exitRuntime)
@@ -542,13 +561,12 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		t.Fatalf("graphql @- hung past context cancellation")
 	}
 
-	// Interactive login with env unset.
 	delete(env, "CANVAS_AUTH_BUNDLE")
 	prBlockLogin, pwBlockLogin := io.Pipe()
 	t.Cleanup(func() { _ = pwBlockLogin.Close(); _ = prBlockLogin.Close() })
 	cancelCtx2, cancel2 := context.WithCancel(context.Background())
 	time.AfterFunc(40*time.Millisecond, cancel2)
-	a, _, _ = makeApp(prBlockLogin, false)
+	a, _, _ = makeApp(prBlockLogin)
 	if code := a.run(cancelCtx2, []string{"login", "--domain", "canvas.example.edu"}); code != exitRuntime {
 		t.Fatalf("canceled interactive login exit=%d, want %d", code, exitRuntime)
 	}
@@ -559,11 +577,10 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	var stdoutBuf bytes.Buffer
 	interStore := filepath.Join(tmpDir, "interactive-creds.json")
 	interApp := &app{
-		stdin:        pr,
-		stdout:       &stdoutBuf,
-		stderr:       &stderrBuf,
-		stdoutIsPipe: false,
-		getenv:       func(string) string { return "" },
+		stdin:  pr,
+		stdout: &stdoutBuf,
+		stderr: &stderrBuf,
+		getenv: func(string) string { return "" },
 		newOAuth: func() *canvasauth.OAuthClient {
 			return &canvasauth.OAuthClient{
 				HTTPClient: muxClient,
@@ -600,7 +617,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		t.Fatalf("interactive login exit=%d stderr=%s", code, stderrBuf.String())
 	}
 
-	a, _, _ = makeApp(strings.NewReader("https://evil.example/canvas/login?code=abc&state=bad\n"), false)
+	a, _, _ = makeApp(strings.NewReader("https://evil.example/canvas/login?code=abc&state=bad\n"))
 	if code := a.run(context.Background(), []string{"login", "--domain", "canvas.example.edu"}); code != exitRuntime {
 		t.Fatalf("bad callback URL exit=%d, want %d", code, exitRuntime)
 	}

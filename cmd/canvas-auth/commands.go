@@ -246,7 +246,7 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	var unsafeStdout, force bool
 	fs.StringVar(&outPath, "out", "", "write bundle atomically to a 0600 file")
 	fs.BoolVar(&force, "force", false, "overwrite existing --out file")
-	fs.BoolVar(&unsafeStdout, "unsafe-stdout", false, "allow printing secret bundle to an interactive terminal")
+	fs.BoolVar(&unsafeStdout, "unsafe-stdout", false, "explicitly allow writing secret bundle to stdout")
 	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
@@ -257,8 +257,8 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	if outPath == "" && force {
 		return usageError{msg: "--force requires --out"}
 	}
-	if outPath == "" && !a.stdoutIsPipe && !unsafeStdout {
-		return usageError{msg: "refusing to write secret bundle to non-pipe stdout (terminal or file); pipe stdout, use --out PATH, or pass --unsafe-stdout"}
+	if outPath == "" && !unsafeStdout {
+		return usageError{msg: "refusing to write secret bundle to stdout without --unsafe-stdout (use --out PATH or pass --unsafe-stdout)"}
 	}
 
 	store, source, storeFilePath, err := a.openStore(g)
@@ -297,7 +297,7 @@ func (a *app) cmdToken(ctx context.Context, g globalOpts, args []string) error {
 	fs.SetOutput(a.stderr)
 	var forceRefresh, unsafeStdout bool
 	fs.BoolVar(&forceRefresh, "refresh", false, "force token refresh before printing")
-	fs.BoolVar(&unsafeStdout, "unsafe-stdout", false, "allow printing bearer token to an interactive terminal")
+	fs.BoolVar(&unsafeStdout, "unsafe-stdout", false, "explicitly allow writing bearer token to stdout")
 	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
@@ -305,8 +305,8 @@ func (a *app) cmdToken(ctx context.Context, g globalOpts, args []string) error {
 	if len(pos) > 0 {
 		return usageError{msg: "token takes no positional arguments"}
 	}
-	if !a.stdoutIsPipe && !unsafeStdout {
-		return usageError{msg: "refusing to write bearer token to non-pipe stdout (terminal or file); pipe stdout or pass --unsafe-stdout"}
+	if !unsafeStdout {
+		return usageError{msg: "refusing to write bearer token to stdout without --unsafe-stdout"}
 	}
 
 	_, ts, store, _, _, err := a.openClient(g)

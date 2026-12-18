@@ -34,7 +34,7 @@ func randomTempName() (string, error) {
 }
 
 // splitRawPath splits an uncleaned path into (isAbs, volume, dirParts, leaf) without collapsing
-// "symlink/.." lexically, so symlink components followed by ".." are still traversed and rejected.
+// "symlink/.." lexically or dropping a terminal "." segment (e.g. "file/." is rejected).
 func splitRawPath(raw string) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
 	if raw == "" || strings.HasSuffix(raw, string(filepath.Separator)) || (filepath.Separator != '/' && strings.HasSuffix(raw, "/")) {
 		return false, "", nil, "", usageError{msg: "path must name a file"}
@@ -45,23 +45,24 @@ func splitRawPath(raw string) (isAbs bool, vol string, dirParts []string, leaf s
 	if isAbs {
 		rest = strings.TrimLeft(rest, string(filepath.Separator)+"/")
 	}
-	var parts []string
-	for _, p := range strings.FieldsFunc(rest, func(r rune) bool {
+	rawParts := strings.FieldsFunc(rest, func(r rune) bool {
 		return r == filepath.Separator || r == '/'
-	}) {
+	})
+	if len(rawParts) == 0 {
+		return false, "", nil, "", usageError{msg: "path must name a file"}
+	}
+	// Check the raw final segment BEFORE skipping "." so "file/." cannot silently target "file".
+	lastRaw := rawParts[len(rawParts)-1]
+	if lastRaw == "." || lastRaw == ".." {
+		return false, "", nil, "", usageError{msg: "path must name a file"}
+	}
+	leaf = lastRaw
+	for _, p := range rawParts[:len(rawParts)-1] {
 		if p == "" || p == "." {
 			continue
 		}
-		parts = append(parts, p)
+		dirParts = append(dirParts, p)
 	}
-	if len(parts) == 0 {
-		return false, "", nil, "", usageError{msg: "path must name a file"}
-	}
-	leaf = parts[len(parts)-1]
-	if leaf == "." || leaf == ".." {
-		return false, "", nil, "", usageError{msg: "path must name a file"}
-	}
-	dirParts = parts[:len(parts)-1]
 	return isAbs, vol, dirParts, leaf, nil
 }
 

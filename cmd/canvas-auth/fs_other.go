@@ -9,70 +9,83 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	canvasauth "github.com/NotRllyRn/canvas-auth"
 )
 
-func openRootDirNoSymlinks(isAbs bool, vol string, parts []string, allowCreate bool, dirPerm os.FileMode) (*os.Root, string, error) {
+func openRootDirNoSymlinks(isAbs bool, vol string, parts []string, allowCreate bool, dirPerm os.FileMode) (*os.Root, error) {
 	start := "."
 	if isAbs {
 		start = vol + string(filepath.Separator)
+	} else {
+		// Consume any leading ".." segments as the starting root; reject ".." after descending
+		// so we never re-resolve an already-traversed path by pathname.
+		var lead []string
+		for len(parts) > 0 && parts[0] == ".." {
+			lead = append(lead, "..")
+			parts = parts[1:]
+		}
+		if len(lead) > 0 {
+			start = filepath.Join(lead...)
+		}
 	}
 	cur, err := os.OpenRoot(start)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	curPath := start
 	for i, part := range parts {
+		if part == ".." {
+			_ = cur.Close()
+			return nil, fmt.Errorf("refusing to traverse '..' after directory component in %q", curPath)
+		}
 		if runtime.GOOS == "darwin" && isAbs && i == 0 && (part == "var" || part == "tmp") {
 			_ = cur.Close()
 			priv := filepath.Join("/private", part)
 			cur, err = os.OpenRoot(priv)
 			if err != nil {
-				return nil, "", err
+				return nil, err
 			}
 			curPath = priv
 			continue
 		}
-		if part == ".." {
-			nextPath := filepath.Join(curPath, "..")
-			_ = cur.Close()
-			cur, err = os.OpenRoot(nextPath)
-			if err != nil {
-				return nil, "", err
-			}
-			curPath = nextPath
-			continue
-		}
-		info, statErr := cur.Lstat(part)
+		before, statErr := cur.Lstat(part)
 		if statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) && allowCreate {
 				if mkErr := cur.Mkdir(part, dirPerm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 					_ = cur.Close()
-					return nil, "", mkErr
+					return nil, mkErr
 				}
-				info, statErr = cur.Lstat(part)
+				before, statErr = cur.Lstat(part)
 			}
 			if statErr != nil {
 				_ = cur.Close()
-				return nil, "", statErr
+				return nil, statErr
 			}
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if before.Mode()&os.ModeSymlink != 0 {
 			_ = cur.Close()
-			return nil, "", fmt.Errorf("refusing to traverse symlink %q", filepath.Join(curPath, part))
+			return nil, fmt.Errorf("refusing to traverse symlink %q", filepath.Join(curPath, part))
 		}
-		if !info.IsDir() {
+		if !before.IsDir() {
 			_ = cur.Close()
-			return nil, "", fmt.Errorf("%q is not a directory", filepath.Join(curPath, part))
+			return nil, fmt.Errorf("%q is not a directory", filepath.Join(curPath, part))
 		}
 		next, openErr := cur.OpenRoot(part)
 		_ = cur.Close()
 		if openErr != nil {
-			return nil, "", openErr
+			return nil, openErr
+		}
+		// Verify the opened directory handle matches the exact non-symlink directory Lstat checked.
+		after, afterErr := next.Stat(".")
+		if afterErr != nil || !os.SameFile(before, after) {
+			_ = next.Close()
+			return nil, fmt.Errorf("directory %q changed during traversal", filepath.Join(curPath, part))
 		}
 		cur = next
 		curPath = filepath.Join(curPath, part)
 	}
-	return cur, curPath, nil
+	return cur, nil
 }
 
 func openRegularFileNoFollow(path string, requirePrivate bool) (*os.File, os.FileInfo, error) {
@@ -80,7 +93,7 @@ func openRegularFileNoFollow(path string, requirePrivate bool) (*os.File, os.Fil
 	if err != nil {
 		return nil, nil, err
 	}
-	root, _, err := openRootDirNoSymlinks(isAbs, vol, dirParts, false, 0)
+	root, err := openRootDirNoSymlinks(isAbs, vol, dirParts, false, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -101,12 +114,32 @@ func openRegularFileNoFollow(path string, requirePrivate bool) (*os.File, os.Fil
 	return f, info, nil
 }
 
-func checkLeafInRoot(root *os.Root, dirPath, leaf string, opts writeFileOpts, displayPath string) error {
+func isProtectedTargetInRoot(root *os.Root, leaf string, protectedPaths []string) bool {
+	if len(protectedPaths) == 0 {
+		return false
+	}
+	dirInfo, dirErr := root.Stat(".")
+	for _, p := range protectedPaths {
+		if p == "" {
+			continue
+		}
+		if dirErr == nil && filepath.Base(p) == leaf {
+			if pdirInfo, err := os.Stat(filepath.Dir(p)); err == nil && os.SameFile(dirInfo, pdirInfo) {
+				return true
+			}
+		}
+	}
+	if leafInfo, err := root.Lstat(leaf); err == nil && isProtectedByFileInfo(leafInfo, protectedPaths) {
+		return true
+	}
+	return false
+}
+
+func checkLeafInRoot(root *os.Root, leaf string, opts writeFileOpts, displayPath string) error {
 	if err := validateSingleLeaf(leaf); err != nil {
 		return err
 	}
-	full := filepath.Join(dirPath, leaf)
-	if isProtectedByPath(displayPath, opts.protectedPaths) || isProtectedByPath(full, opts.protectedPaths) {
+	if isProtectedByPath(displayPath, opts.protectedPaths) || isProtectedTargetInRoot(root, leaf, opts.protectedPaths) {
 		return usageError{msg: "refusing to overwrite active credentials store file"}
 	}
 	info, err := root.Lstat(leaf)
@@ -115,9 +148,6 @@ func checkLeafInRoot(root *os.Root, dirPath, leaf string, opts writeFileOpts, di
 			return nil
 		}
 		return err
-	}
-	if isProtectedByFileInfo(info, opts.protectedPaths) {
-		return usageError{msg: "refusing to overwrite active credentials store file"}
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("refusing to overwrite non-regular file %q", displayPath)
@@ -128,24 +158,73 @@ func checkLeafInRoot(root *os.Root, dirPath, leaf string, opts writeFileOpts, di
 	return nil
 }
 
-func createTempFileInRoot(root *os.Root, mode os.FileMode) (*os.File, string, error) {
+func createPrivateStageInRoot(root *os.Root, fileMode os.FileMode) (*os.Root, string, *os.File, error) {
 	for range 16 {
 		name, err := randomTempName()
 		if err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
-		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL|osNoFollowFlag, mode)
-		if err == nil {
-			return f, name, nil
+		if mkErr := root.Mkdir(name, 0o700); mkErr != nil {
+			if errors.Is(mkErr, os.ErrExist) {
+				continue
+			}
+			return nil, "", nil, mkErr
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, "", err
+		before, lerr := root.Lstat(name)
+		if lerr != nil || before.Mode()&os.ModeSymlink != 0 || !before.IsDir() {
+			_ = root.Remove(name)
+			return nil, "", nil, errors.New("staging directory verification failed")
 		}
+		if runtime.GOOS != "windows" && before.Mode().Perm()&0o077 != 0 {
+			_ = root.Remove(name)
+			return nil, "", nil, errors.New("staging directory permissions are too permissive")
+		}
+		stageRoot, openErr := root.OpenRoot(name)
+		if openErr != nil {
+			_ = root.Remove(name)
+			return nil, "", nil, openErr
+		}
+		after, aerr := stageRoot.Stat(".")
+		if aerr != nil || !os.SameFile(before, after) {
+			_ = stageRoot.Close()
+			_ = root.Remove(name)
+			return nil, "", nil, errors.New("staging directory changed during open")
+		}
+		tmp, tmpErr := stageRoot.OpenFile("out", os.O_RDWR|os.O_CREATE|os.O_EXCL|osNoFollowFlag, fileMode)
+		if tmpErr != nil {
+			_ = stageRoot.Close()
+			_ = root.Remove(name)
+			return nil, "", nil, tmpErr
+		}
+		return stageRoot, name, tmp, nil
 	}
-	return nil, "", errors.New("failed to allocate unique temporary file")
+	return nil, "", nil, errors.New("failed to allocate unique staging directory")
+}
+
+func publishFromStageInRoot(root *os.Root, stageName, leaf string, opts writeFileOpts, displayPath string) (movedOut bool, err error) {
+	if err := checkLeafInRoot(root, leaf, opts, displayPath); err != nil {
+		return false, err
+	}
+	src := stageName + "/out"
+	if !opts.force {
+		if err := root.Link(src, leaf); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return false, fmt.Errorf("refusing to overwrite existing file %q; pass --force to overwrite (%w)", displayPath, errOverwriteRefused)
+			}
+			return false, err
+		}
+		return false, nil
+	}
+	if err := root.Rename(src, leaf); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func writeFileAtomic(destPath string, opts writeFileOpts, writeFn func(io.Writer) error) error {
+	if opts.private && !posixPrivateFilesSupported {
+		return canvasauth.ErrUnsupportedPlatform
+	}
 	isAbs, vol, dirParts, leaf, err := splitRawPath(destPath)
 	if err != nil {
 		return err
@@ -159,55 +238,29 @@ func writeFileAtomic(destPath string, opts writeFileOpts, writeFn func(io.Writer
 		dirPerm = 0o700
 		fileMode = 0o600
 	}
-	root, dirPath, err := openRootDirNoSymlinks(isAbs, vol, dirParts, true, dirPerm)
+	root, err := openRootDirNoSymlinks(isAbs, vol, dirParts, true, dirPerm)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
 
-	if err := checkLeafInRoot(root, dirPath, leaf, opts, destPath); err != nil {
+	if err := checkLeafInRoot(root, leaf, opts, destPath); err != nil {
 		return err
 	}
 
-	if !opts.force {
-		f, err := root.OpenFile(leaf, os.O_WRONLY|os.O_CREATE|os.O_EXCL|osNoFollowFlag, fileMode)
-		if err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return fmt.Errorf("refusing to overwrite existing file %q; pass --force to overwrite (%w)", destPath, errOverwriteRefused)
-			}
-			return err
-		}
-		cleanup := true
-		defer func() {
-			if cleanup {
-				_ = root.Remove(leaf)
-			}
-		}()
-		if err := writeFn(f); err != nil {
-			_ = f.Close()
-			return err
-		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			return err
-		}
-		if err := f.Close(); err != nil {
-			return err
-		}
-		cleanup = false
-		return nil
-	}
-
-	tmp, tmpName, err := createTempFileInRoot(root, fileMode)
+	stageRoot, stageName, tmp, err := createPrivateStageInRoot(root, fileMode)
 	if err != nil {
 		return err
 	}
-	removeTmp := true
+	movedOut := false
 	defer func() {
-		if removeTmp {
-			_ = root.Remove(tmpName)
+		if !movedOut {
+			_ = stageRoot.Remove("out")
 		}
+		_ = stageRoot.Close()
+		_ = root.Remove(stageName)
 	}()
+
 	if err := writeFn(tmp); err != nil {
 		_ = tmp.Close()
 		return err
@@ -219,17 +272,15 @@ func writeFileAtomic(destPath string, opts writeFileOpts, writeFn func(io.Writer
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := checkLeafInRoot(root, dirPath, leaf, opts, destPath); err != nil {
-		return err
-	}
-	if err := os.Rename(filepath.Join(dirPath, tmpName), filepath.Join(dirPath, leaf)); err != nil {
-		return err
-	}
-	removeTmp = false
-	return nil
+
+	movedOut, err = publishFromStageInRoot(root, stageName, leaf, opts, destPath)
+	return err
 }
 
 func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn func(io.Writer) (string, error)) (string, error) {
+	if opts.private && !posixPrivateFilesSupported {
+		return "", canvasauth.ErrUnsupportedPlatform
+	}
 	isAbs, vol, dirParts, err := splitRawDir(outDir)
 	if err != nil {
 		return "", err
@@ -240,21 +291,23 @@ func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn fun
 		dirPerm = 0o700
 		fileMode = 0o600
 	}
-	root, dirPath, err := openRootDirNoSymlinks(isAbs, vol, dirParts, true, dirPerm)
+	root, err := openRootDirNoSymlinks(isAbs, vol, dirParts, true, dirPerm)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = root.Close() }()
 
-	tmp, tmpName, err := createTempFileInRoot(root, fileMode)
+	stageRoot, stageName, tmp, err := createPrivateStageInRoot(root, fileMode)
 	if err != nil {
 		return "", err
 	}
-	removeTmp := true
+	movedOut := false
 	defer func() {
-		if removeTmp {
-			_ = root.Remove(tmpName)
+		if !movedOut {
+			_ = stageRoot.Remove("out")
 		}
+		_ = stageRoot.Close()
+		_ = root.Remove(stageName)
 	}()
 
 	leaf, err := writeAndNameFn(tmp)
@@ -271,21 +324,9 @@ func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn fun
 	}
 
 	destPath := filepath.Join(outDir, leaf)
-	if err := checkLeafInRoot(root, dirPath, leaf, opts, destPath); err != nil {
+	movedOut, err = publishFromStageInRoot(root, stageName, leaf, opts, destPath)
+	if err != nil {
 		return "", err
 	}
-	if !opts.force {
-		if err := os.Link(filepath.Join(dirPath, tmpName), filepath.Join(dirPath, leaf)); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return "", fmt.Errorf("refusing to overwrite existing file %q; pass --force to overwrite (%w)", destPath, errOverwriteRefused)
-			}
-			return "", err
-		}
-		return destPath, nil
-	}
-	if err := os.Rename(filepath.Join(dirPath, tmpName), filepath.Join(dirPath, leaf)); err != nil {
-		return "", err
-	}
-	removeTmp = false
 	return destPath, nil
 }

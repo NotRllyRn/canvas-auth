@@ -10,7 +10,11 @@ import (
 	"path/filepath"
 	"syscall"
 	"unsafe"
+
+	canvasauth "github.com/NotRllyRn/canvas-auth"
 )
+
+const linuxATRemoveDir = 0x200
 
 func openDirFDNoSymlinks(isAbs bool, parts []string, allowCreate bool, dirPerm uint32) (int, error) {
 	start := "."
@@ -73,6 +77,23 @@ func linkat(olddirfd int, oldpath string, newdirfd int, newpath string, flags in
 	return nil
 }
 
+func unlinkatFlags(dirfd int, path string, flags int) error {
+	p, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_UNLINKAT,
+		uintptr(dirfd),
+		uintptr(unsafe.Pointer(p)),
+		uintptr(flags),
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
 func isProtectedTargetInDirFD(dirfd int, leaf string, protectedPaths []string) bool {
 	if len(protectedPaths) == 0 {
 		return false
@@ -91,7 +112,6 @@ func isProtectedTargetInDirFD(dirfd int, leaf string, protectedPaths []string) b
 			}
 		}
 	}
-	// Check existing leaf inode against protected paths (catches hardlinks too).
 	fd, err := syscall.Openat(dirfd, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err == nil {
 		f := os.NewFile(uintptr(fd), leaf)
@@ -131,22 +151,42 @@ func openRegularFileNoFollow(path string, requirePrivate bool) (*os.File, os.Fil
 	return f, info, nil
 }
 
-func createTempFileInDirFD(dirfd int, mode uint32) (*os.File, string, error) {
+// createPrivateStageInDirFD creates a private 0700 staging subdirectory pinned by fd inside dirfd
+// and opens a temp file inside it. Because stagefd is 0700 and owned by our euid, other users in
+// a shared writable directory cannot tamper with or swap the staged file before linkat/renameat.
+func createPrivateStageInDirFD(dirfd int, fileMode uint32) (stagefd int, stageName string, tmp *os.File, err error) {
+	euid := uint32(os.Geteuid())
 	for range 16 {
-		name, err := randomTempName()
-		if err != nil {
-			return nil, "", err
+		name, rndErr := randomTempName()
+		if rndErr != nil {
+			return -1, "", nil, rndErr
 		}
-		// Rely on OS umask for non-private files (0o666) instead of chmod so private umasks are preserved.
-		fd, err := syscall.Openat(dirfd, name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, mode)
-		if err == nil {
-			return os.NewFile(uintptr(fd), name), name, nil
+		if mkErr := syscall.Mkdirat(dirfd, name, 0o700); mkErr != nil {
+			if errors.Is(mkErr, syscall.EEXIST) {
+				continue
+			}
+			return -1, "", nil, mkErr
 		}
-		if !errors.Is(err, syscall.EEXIST) {
-			return nil, "", err
+		sfd, openErr := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if openErr != nil {
+			_ = unlinkatFlags(dirfd, name, linuxATRemoveDir)
+			return -1, "", nil, openErr
 		}
+		var st syscall.Stat_t
+		if fstatErr := syscall.Fstat(sfd, &st); fstatErr != nil || st.Uid != euid || st.Mode&0o077 != 0 {
+			_ = syscall.Close(sfd)
+			_ = unlinkatFlags(dirfd, name, linuxATRemoveDir)
+			return -1, "", nil, errors.New("staging directory failed ownership or permission check")
+		}
+		tfd, tmpErr := syscall.Openat(sfd, "out", syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, fileMode)
+		if tmpErr != nil {
+			_ = syscall.Close(sfd)
+			_ = unlinkatFlags(dirfd, name, linuxATRemoveDir)
+			return -1, "", nil, tmpErr
+		}
+		return sfd, name, os.NewFile(uintptr(tfd), "out"), nil
 	}
-	return nil, "", errors.New("failed to allocate unique temporary file")
+	return -1, "", nil, errors.New("failed to allocate unique staging directory")
 }
 
 func checkLeafBeforePlaceInDirFD(dirfd int, leaf string, opts writeFileOpts, displayPath string) error {
@@ -181,13 +221,13 @@ func checkLeafBeforePlaceInDirFD(dirfd int, leaf string, opts writeFileOpts, dis
 	return nil
 }
 
-func placeTempInDirFD(dirfd int, tmpName, leaf string, opts writeFileOpts, displayPath string) (unlinkedTmp bool, err error) {
+func publishFromStageFD(stagefd, dirfd int, leaf string, opts writeFileOpts, displayPath string) (movedOut bool, err error) {
 	if err := checkLeafBeforePlaceInDirFD(dirfd, leaf, opts, displayPath); err != nil {
 		return false, err
 	}
 	if !opts.force {
-		// linkat is atomic within the pinned dirfd and fails with EEXIST if leaf exists (including symlinks).
-		if err := linkat(dirfd, tmpName, dirfd, leaf, 0); err != nil {
+		// linkat publishes directly from pinned stagefd (0700) into dirfd without re-resolving stageName.
+		if err := linkat(stagefd, "out", dirfd, leaf, 0); err != nil {
 			if errors.Is(err, syscall.EEXIST) {
 				return false, fmt.Errorf("refusing to overwrite existing file %q; pass --force to overwrite (%w)", displayPath, errOverwriteRefused)
 			}
@@ -195,13 +235,16 @@ func placeTempInDirFD(dirfd int, tmpName, leaf string, opts writeFileOpts, displ
 		}
 		return false, nil
 	}
-	if err := syscall.Renameat(dirfd, tmpName, dirfd, leaf); err != nil {
+	if err := syscall.Renameat(stagefd, "out", dirfd, leaf); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
 func writeFileAtomic(destPath string, opts writeFileOpts, writeFn func(io.Writer) error) error {
+	if opts.private && !posixPrivateFilesSupported {
+		return canvasauth.ErrUnsupportedPlatform
+	}
 	isAbs, _, dirParts, leaf, err := splitRawPath(destPath)
 	if err != nil {
 		return err
@@ -225,15 +268,17 @@ func writeFileAtomic(destPath string, opts writeFileOpts, writeFn func(io.Writer
 		return err
 	}
 
-	tmp, tmpName, err := createTempFileInDirFD(dirfd, fileMode)
+	stagefd, stageName, tmp, err := createPrivateStageInDirFD(dirfd, fileMode)
 	if err != nil {
 		return err
 	}
-	removeTmp := true
+	movedOut := false
 	defer func() {
-		if removeTmp {
-			_ = syscall.Unlinkat(dirfd, tmpName)
+		if !movedOut {
+			_ = syscall.Unlinkat(stagefd, "out")
 		}
+		_ = syscall.Close(stagefd)
+		_ = unlinkatFlags(dirfd, stageName, linuxATRemoveDir)
 	}()
 
 	if err := writeFn(tmp); err != nil {
@@ -248,17 +293,14 @@ func writeFileAtomic(destPath string, opts writeFileOpts, writeFn func(io.Writer
 		return err
 	}
 
-	renamed, err := placeTempInDirFD(dirfd, tmpName, leaf, opts, destPath)
-	if err != nil {
-		return err
-	}
-	if renamed {
-		removeTmp = false
-	}
-	return nil
+	movedOut, err = publishFromStageFD(stagefd, dirfd, leaf, opts, destPath)
+	return err
 }
 
 func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn func(io.Writer) (string, error)) (string, error) {
+	if opts.private && !posixPrivateFilesSupported {
+		return "", canvasauth.ErrUnsupportedPlatform
+	}
 	isAbs, _, dirParts, err := splitRawDir(outDir)
 	if err != nil {
 		return "", err
@@ -275,15 +317,17 @@ func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn fun
 	}
 	defer func() { _ = syscall.Close(dirfd) }()
 
-	tmp, tmpName, err := createTempFileInDirFD(dirfd, fileMode)
+	stagefd, stageName, tmp, err := createPrivateStageInDirFD(dirfd, fileMode)
 	if err != nil {
 		return "", err
 	}
-	removeTmp := true
+	movedOut := false
 	defer func() {
-		if removeTmp {
-			_ = syscall.Unlinkat(dirfd, tmpName)
+		if !movedOut {
+			_ = syscall.Unlinkat(stagefd, "out")
 		}
+		_ = syscall.Close(stagefd)
+		_ = unlinkatFlags(dirfd, stageName, linuxATRemoveDir)
 	}()
 
 	leaf, err := writeAndNameFn(tmp)
@@ -300,12 +344,9 @@ func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn fun
 	}
 
 	destPath := filepath.Join(outDir, leaf)
-	renamed, err := placeTempInDirFD(dirfd, tmpName, leaf, opts, destPath)
+	movedOut, err = publishFromStageFD(stagefd, dirfd, leaf, opts, destPath)
 	if err != nil {
 		return "", err
-	}
-	if renamed {
-		removeTmp = false
 	}
 	return destPath, nil
 }
