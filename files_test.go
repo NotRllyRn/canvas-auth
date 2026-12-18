@@ -911,6 +911,10 @@ func TestHTTP2TLSConfirmationAndDownloadWithRotatedRefreshAndLearnedUserID(t *te
 				http.Error(w, "want POST", http.StatusMethodNotAllowed)
 				return
 			}
+			if r.ProtoMajor != 1 {
+				http.Error(w, "expected HTTP/1.1 confirmation", http.StatusHTTPVersionNotSupported)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 321, "display_name": "h2.txt"})
 		case "/api/v1/files/321":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -949,9 +953,19 @@ func TestHTTP2TLSConfirmationAndDownloadWithRotatedRefreshAndLearnedUserID(t *te
 	if err != nil {
 		t.Fatalf("NewTokenSource: %v", err)
 	}
+	// Explicitly enable HTTP/2 via Go 1.24 Transport.Protocols on the caller's Canvas client;
+	// confirmation POST must still downgrade cleanly to HTTP/1.1.
+	h2Client := canvasH2.Client()
+	h2Tr := h2Client.Transport.(*http.Transport).Clone()
+	protos := new(http.Protocols)
+	protos.SetHTTP1(true)
+	protos.SetHTTP2(true)
+	h2Tr.Protocols = protos
+	h2Client = &http.Client{Transport: h2Tr}
+
 	client, err := NewClient(ClientConfig{
 		TokenSource:         ts,
-		HTTPClient:          canvasH2.Client(),
+		HTTPClient:          h2Client,
 		StorageHTTPClient:   storageSrv.Client(),
 		AllowPrivateStorage: true,
 	})
@@ -959,7 +973,7 @@ func TestHTTP2TLSConfirmationAndDownloadWithRotatedRefreshAndLearnedUserID(t *te
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	// 1) Upload confirmation against HTTP/2-enabled TLS server succeeds cleanly (ALPN negotiated http/1.1).
+	// 1) Upload confirmation against HTTP/2-enabled TLS server succeeds over HTTP/1.1 (even with Protocols.SetHTTP2(true)).
 	initPath, _ := CourseFilesUploadPath(10)
 	f, err := client.Upload(context.Background(), UploadRequest{
 		InitPath: initPath,
@@ -969,6 +983,17 @@ func TestHTTP2TLSConfirmationAndDownloadWithRotatedRefreshAndLearnedUserID(t *te
 	})
 	if err != nil || f.ID != 321 {
 		t.Fatalf("Upload against HTTP/2 TLS server failed: f=%+v err=%v", f, err)
+	}
+
+	// 1b) DoRaw POST preserves io.Closer on caller-supplied request body.
+	tracked := &trackCloseBody{Reader: strings.NewReader(`{"ok":true}`)}
+	resp, err := client.DoRaw(context.Background(), http.MethodPost, "/api/v1/courses/10/files", nil, "application/json", tracked)
+	if err != nil {
+		t.Fatalf("DoRaw POST: %v", err)
+	}
+	_ = resp.Body.Close()
+	if !tracked.closed {
+		t.Fatal("DoRaw did not close caller-provided io.ReadCloser body")
 	}
 
 	// 2) DownloadFile starting with UserID=0 succeeds across 401 refresh that rotates refresh_token AND learns UserID=42.

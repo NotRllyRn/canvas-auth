@@ -127,8 +127,9 @@ func buildStorageHTTPClient(supplied *http.Client, allowPrivate bool) (*http.Cli
 		}
 		if !allowPrivate {
 			// Build a fresh HTTP/1.1 transport with no Proxy, DialTLS, or TLSNextProto callbacks
-			// and ALPN locked to http/1.1 so every HTTP and HTTPS connection MUST pass through safePublicDialContext.
+			// and ALPN/Protocols locked to http/1.1 so every HTTP and HTTPS connection MUST pass through safePublicDialContext.
 			tr.TLSClientConfig = cloneTLSForHTTP1(tr.TLSClientConfig)
+			tr.Protocols = http1OnlyProtocols()
 			tr.Proxy = nil
 			tr.ForceAttemptHTTP2 = false
 			tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
@@ -939,6 +940,7 @@ func (c *Client) oneShotCanvasHTTPClient() *http.Client {
 			cl := def.Clone()
 			cl.DisableKeepAlives = true
 			cl.ForceAttemptHTTP2 = false
+			cl.Protocols = http1OnlyProtocols()
 			cl.TLSClientConfig = cloneTLSForHTTP1(cl.TLSClientConfig)
 			cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 			cp.Transport = cl
@@ -947,11 +949,18 @@ func (c *Client) oneShotCanvasHTTPClient() *http.Client {
 		cl := tr.Clone()
 		cl.DisableKeepAlives = true
 		cl.ForceAttemptHTTP2 = false
+		cl.Protocols = http1OnlyProtocols()
 		cl.TLSClientConfig = cloneTLSForHTTP1(cl.TLSClientConfig)
 		cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 		cp.Transport = cl
 	}
 	return &cp
+}
+
+func http1OnlyProtocols() *http.Protocols {
+	p := new(http.Protocols)
+	p.SetHTTP1(true)
+	return p
 }
 
 func cloneTLSForHTTP1(base *tls.Config) *tls.Config {

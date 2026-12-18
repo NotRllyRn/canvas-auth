@@ -205,7 +205,11 @@ func (c *Client) doCanvasURL(
 			case *bytes.Buffer:
 				contentLen = int64(v.Len())
 			}
-			reqBody = nonReplayableReader{r: body}
+			if rc, ok := body.(io.ReadCloser); ok {
+				reqBody = nonReplayableReadCloser{rc: rc}
+			} else {
+				reqBody = nonReplayableReader{r: body}
+			}
 		}
 		req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
 		if err != nil {
@@ -474,3 +478,11 @@ type nonReplayableReader struct {
 }
 
 func (n nonReplayableReader) Read(p []byte) (int, error) { return n.r.Read(p) }
+
+// nonReplayableReadCloser preserves io.Closer when callers pass an io.ReadCloser to DoRaw.
+type nonReplayableReadCloser struct {
+	rc io.ReadCloser
+}
+
+func (n nonReplayableReadCloser) Read(p []byte) (int, error) { return n.rc.Read(p) }
+func (n nonReplayableReadCloser) Close() error               { return n.rc.Close() }
