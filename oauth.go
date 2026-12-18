@@ -111,9 +111,15 @@ type OAuthClient struct {
 	AllowInsecureHTTP bool // test-only opt-in; production callers should leave false
 }
 
-func (o *OAuthClient) httpClient() *http.Client {
+// noRedirectHTTPClient always copies any caller-provided HTTPClient and disables redirects
+// so OAuth token exchanges and mobile discovery can never replay credentials or downgrade to HTTP.
+func (o *OAuthClient) noRedirectHTTPClient() *http.Client {
 	if o != nil && o.HTTPClient != nil {
-		return o.HTTPClient
+		cp := *o.HTTPClient
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		return &cp
 	}
 	return defaultHTTPClient()
 }
@@ -170,14 +176,14 @@ func (o *OAuthClient) MobileVerify(ctx context.Context, domain string) (MobileVe
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Err: err}
+		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "failed to construct discovery request"}
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := o.httpClient().Do(req)
+	resp, err := o.noRedirectHTTPClient().Do(req)
 	if err != nil {
-		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Err: err}
+		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "discovery request failed", Err: err}
 	}
 	defer resp.Body.Close()
 
@@ -193,16 +199,16 @@ func (o *OAuthClient) MobileVerify(ctx context.Context, domain string) (MobileVe
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
 	if err != nil {
-		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Err: err}
+		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "failed reading discovery response", Err: err}
 	}
 	var res MobileVerifyResult
 	if err := json.Unmarshal(body, &res); err != nil {
-		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "invalid JSON response", Err: err}
+		return MobileVerifyResult{}, &AuthError{Op: "mobile_verify", Description: "invalid JSON response"}
 	}
 	if !res.Authorized || res.Result != 0 {
 		return MobileVerifyResult{}, &AuthError{
 			Op:          "mobile_verify",
-			Description: fmt.Sprintf("domain %q not authorized for mobile verify (authorized=%t, result=%d)", host, res.Authorized, res.Result),
+			Description: fmt.Sprintf("domain not authorized for mobile verify (authorized=%t, result=%d)", res.Authorized, res.Result),
 		}
 	}
 	if res.ClientID == "" || res.ClientSecret == "" || res.BaseURL == "" {
@@ -233,6 +239,15 @@ type Login struct {
 	oauth *OAuthClient
 }
 
+// String redacts client secret and CSRF state.
+func (l Login) String() string {
+	return fmt.Sprintf("Login{base_url=%q, client_id=%q, client_secret=%s, redirect_uri=%q, state=%s}",
+		l.BaseURL, l.ClientID, redactPresence(l.ClientSecret), l.RedirectURI, redactPresence(l.State))
+}
+
+// GoString redacts client secret and CSRF state for %#v formatting.
+func (l Login) GoString() string { return l.String() }
+
 // LoginOptions configures BeginLogin.
 type LoginOptions struct {
 	BaseURL      string
@@ -243,6 +258,15 @@ type LoginOptions struct {
 	Scope        string
 	Mobile       bool
 }
+
+// String redacts client secret.
+func (o LoginOptions) String() string {
+	return fmt.Sprintf("LoginOptions{base_url=%q, client_id=%q, client_secret=%s, redirect_uri=%q, mobile=%t}",
+		o.BaseURL, o.ClientID, redactPresence(o.ClientSecret), o.RedirectURI, o.Mobile)
+}
+
+// GoString redacts client secret for %#v formatting.
+func (o LoginOptions) GoString() string { return o.String() }
 
 // BeginLogin creates a new interactive OAuth2 login session with a fresh random CSRF state.
 func (o *OAuthClient) BeginLogin(opts LoginOptions) (*Login, error) {
@@ -257,8 +281,12 @@ func (o *OAuthClient) BeginLogin(opts LoginOptions) (*Login, error) {
 	if redirectURI == "" {
 		redirectURI = o.redirectURI()
 	}
-	if _, err := parseAbsoluteURL(redirectURI, o.allowInsecureHTTP()); err != nil {
-		return nil, &AuthError{Op: "begin_login", Description: fmt.Sprintf("invalid redirect_uri: %v", err)}
+	ru, err := parseAbsoluteURL(redirectURI, o.allowInsecureHTTP())
+	if err != nil {
+		return nil, &AuthError{Op: "begin_login", Description: "invalid redirect_uri"}
+	}
+	if ru.Fragment != "" {
+		return nil, &AuthError{Op: "begin_login", Description: "redirect_uri must not contain a fragment"}
 	}
 	purpose := strings.TrimSpace(opts.Purpose)
 	if purpose == "" {
@@ -349,15 +377,18 @@ func (l *Login) CompleteWithCode(ctx context.Context, code string) (Session, err
 }
 
 // ParseCallbackURL validates that rawURL matches expectedRedirectURI (origin + path) and expectedState,
-// surfaces any OAuth error query parameters, and extracts the authorization code.
+// rejects malformed or duplicate query parameters, surfaces allowlisted OAuth error codes, and returns code.
 func ParseCallbackURL(rawURL, expectedRedirectURI, expectedState string) (string, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return "", &AuthError{Op: "parse_callback", Description: "callback URL is empty"}
 	}
 	got, err := url.Parse(rawURL)
-	if err != nil || !got.IsAbs() {
+	if err != nil || !got.IsAbs() || got.Host == "" {
 		return "", &AuthError{Op: "parse_callback", Description: "invalid callback URL"}
+	}
+	if got.User != nil {
+		return "", &AuthError{Op: "parse_callback", Description: "callback URL must not contain userinfo"}
 	}
 	if expectedRedirectURI != "" {
 		want, err := url.Parse(expectedRedirectURI)
@@ -371,13 +402,23 @@ func ParseCallbackURL(rawURL, expectedRedirectURI, expectedState string) (string
 			}
 		}
 	}
-	q := got.Query()
-	if oauthErr := strings.TrimSpace(q.Get("error")); oauthErr != "" {
+	q, err := url.ParseQuery(got.RawQuery)
+	if err != nil {
+		return "", &AuthError{Op: "parse_callback", Description: "malformed callback query string"}
+	}
+	if errs := q["error"]; len(errs) > 0 {
+		if len(errs) > 1 {
+			return "", &AuthError{Op: "parse_callback", Description: "ambiguous duplicate error parameter"}
+		}
+		code, desc := sanitizeOAuthErrorCode(errs[0])
 		return "", &AuthError{
 			Op:          "parse_callback",
-			Code:        oauthErr,
-			Description: strings.TrimSpace(q.Get("error_description")),
+			Code:        code,
+			Description: desc,
 		}
+	}
+	if states := q["state"]; len(states) > 1 {
+		return "", &AuthError{Op: "parse_callback", Description: "ambiguous duplicate state parameter"}
 	}
 	if expectedState != "" {
 		gotState := q.Get("state")
@@ -385,7 +426,14 @@ func ParseCallbackURL(rawURL, expectedRedirectURI, expectedState string) (string
 			return "", &AuthError{Op: "parse_callback", Description: "OAuth state mismatch"}
 		}
 	}
-	code := strings.TrimSpace(q.Get("code"))
+	codes := q["code"]
+	if len(codes) > 1 {
+		return "", &AuthError{Op: "parse_callback", Description: "ambiguous duplicate code parameter"}
+	}
+	code := ""
+	if len(codes) == 1 {
+		code = strings.TrimSpace(codes[0])
+	}
 	if code == "" {
 		return "", &AuthError{Op: "parse_callback", Description: "callback URL missing code query parameter"}
 	}
@@ -400,6 +448,15 @@ type ExchangeRequest struct {
 	RedirectURI  string
 	Code         string
 }
+
+// String redacts client secret and authorization code.
+func (r ExchangeRequest) String() string {
+	return fmt.Sprintf("ExchangeRequest{base_url=%q, client_id=%q, client_secret=%s, redirect_uri=%q, code=%s}",
+		r.BaseURL, r.ClientID, redactPresence(r.ClientSecret), r.RedirectURI, redactPresence(r.Code))
+}
+
+// GoString redacts client secret and authorization code for %#v formatting.
+func (r ExchangeRequest) GoString() string { return r.String() }
 
 type tokenResponse struct {
 	AccessToken  string `json:"access_token"`
@@ -518,15 +575,15 @@ func (o *OAuthClient) postToken(ctx context.Context, op, baseURL string, form ur
 	endpoint := baseURL + "/login/oauth2/token"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return tokenResponse{}, &AuthError{Op: op, Err: err}
+		return tokenResponse{}, &AuthError{Op: op, Description: "failed to construct token request"}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", o.userAgent())
 
-	resp, err := o.httpClient().Do(req)
+	resp, err := o.noRedirectHTTPClient().Do(req)
 	if err != nil {
-		return tokenResponse{}, &AuthError{Op: op, Err: err}
+		return tokenResponse{}, &AuthError{Op: op, Description: "token request failed", Err: err}
 	}
 	defer resp.Body.Close()
 
@@ -548,11 +605,11 @@ func (o *OAuthClient) postToken(ctx context.Context, op, baseURL string, form ur
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
 	if err != nil {
-		return tokenResponse{}, &AuthError{Op: op, Err: err}
+		return tokenResponse{}, &AuthError{Op: op, Description: "failed reading token response", Err: err}
 	}
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
-		return tokenResponse{}, &AuthError{Op: op, Description: "invalid token JSON response", Err: err}
+		return tokenResponse{}, &AuthError{Op: op, Description: "invalid token JSON response"}
 	}
 	if tr.AccessToken == "" {
 		return tokenResponse{}, &AuthError{Op: op, Description: "token response missing access_token"}
@@ -592,16 +649,16 @@ func normalizeDomain(input string) (string, error) {
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err != nil || u.Host == "" {
-			return "", fmt.Errorf("invalid domain %q", input)
+			return "", errors.New("invalid domain")
 		}
 		if u.User != nil {
-			return "", fmt.Errorf("domain must not contain userinfo")
+			return "", errors.New("domain must not contain userinfo")
 		}
 		s = u.Host
 	}
 	s = strings.TrimSuffix(s, "/")
 	if strings.ContainsAny(s, "/?#@ \t\r\n") {
-		return "", fmt.Errorf("invalid domain %q", input)
+		return "", errors.New("invalid domain")
 	}
 	return strings.ToLower(s), nil
 }
@@ -609,7 +666,7 @@ func normalizeDomain(input string) (string, error) {
 func parseAbsoluteURL(raw string, allowHTTP bool) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !u.IsAbs() || u.Host == "" {
-		return nil, fmt.Errorf("invalid URL %q", raw)
+		return nil, errors.New("invalid URL")
 	}
 	if u.User != nil {
 		return nil, errors.New("URL must not contain userinfo")
@@ -618,10 +675,10 @@ func parseAbsoluteURL(raw string, allowHTTP bool) (*url.URL, error) {
 	case "https":
 	case "http":
 		if !allowHTTP {
-			return nil, fmt.Errorf("insecure http scheme not allowed for %q", u.Host)
+			return nil, errors.New("insecure http scheme not allowed")
 		}
 	default:
-		return nil, fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+		return nil, errors.New("unsupported URL scheme")
 	}
 	return u, nil
 }
@@ -632,7 +689,7 @@ func normalizeOrigin(raw string, allowHTTP bool) (string, error) {
 		return "", err
 	}
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("base URL %q must be an origin without path or query", raw)
+		return "", errors.New("base URL must be an origin without path, query, or fragment")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := normalizeHostPort(scheme, u.Host)

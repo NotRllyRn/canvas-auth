@@ -43,14 +43,12 @@ func TestBundleCodecRoundTrip(t *testing.T) {
 		t.Fatalf("mismatch:\ngot  %+v\nwant %+v", decoded, orig)
 	}
 
-	// Raw versioned JSON also accepted.
 	rawJSON := `{"v":1,"session":{"base_url":"https://canvas.example.edu","client_id":"c","token":{"refresh_token":"r"}}}`
 	got, err := DecodeBundle(rawJSON)
 	if err != nil || got.Token.RefreshToken != "r" {
 		t.Fatalf("raw JSON DecodeBundle failed: %+v, %v", got, err)
 	}
 
-	// Unsupported version rejected.
 	if _, err := DecodeBundle(`{"v":99,"session":{"base_url":"https://canvas.example.edu"}}`); err == nil {
 		t.Fatal("expected unsupported version error")
 	}
@@ -81,7 +79,6 @@ func TestEnvStoreBundleAndVars(t *testing.T) {
 		t.Fatalf("Load bundle: %+v, %v", loaded, err)
 	}
 
-	// Update persists in process memory.
 	if err := store.Update(context.Background(), func(s *Session) error {
 		s.Token.AccessToken = "acc2"
 		return nil
@@ -93,7 +90,6 @@ func TestEnvStoreBundleAndVars(t *testing.T) {
 		t.Fatalf("expected updated in-memory token, got %q (err=%v)", loaded2.Token.AccessToken, err)
 	}
 
-	// Individual env vars fallback.
 	envMap := map[string]string{
 		"CANVAS_DOMAIN":        "canvas.example.edu",
 		"CANVAS_CLIENT_ID":     "cid2",
@@ -111,6 +107,9 @@ func TestEnvStoreBundleAndVars(t *testing.T) {
 }
 
 func TestFileStorePermissionsAtomicityAndConcurrency(t *testing.T) {
+	if !fileStoreSupported {
+		t.Skip("FileStore unsupported on this platform")
+	}
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -149,6 +148,24 @@ func TestFileStorePermissionsAtomicityAndConcurrency(t *testing.T) {
 		}
 	}
 
+	// Reject world-readable credentials file on Load.
+	badPermPath := filepath.Join(dir, "world.json")
+	if err := os.WriteFile(badPermPath, []byte(`{"v":1,"session":{"base_url":"https://canvas.example.edu","token":{"access_token":"a"}}}`), 0o644); err != nil {
+		t.Fatalf("write badPermPath: %v", err)
+	}
+	_ = os.Chmod(badPermPath, 0o644)
+	if _, err := NewFileStore(badPermPath).Load(context.Background()); err == nil {
+		t.Fatal("expected Load to reject 0644 credentials file")
+	}
+
+	// Reject symlink credentials path on Load.
+	symPath := filepath.Join(dir, "link.json")
+	if err := os.Symlink(path, symPath); err == nil {
+		if _, err := NewFileStore(symPath).Load(context.Background()); err == nil {
+			t.Fatal("expected Load to reject symlink credentials file")
+		}
+	}
+
 	// Callback failure leaves on-disk state intact.
 	boom := errors.New("boom")
 	if err := store.Update(context.Background(), func(s *Session) error {
@@ -162,7 +179,7 @@ func TestFileStorePermissionsAtomicityAndConcurrency(t *testing.T) {
 		t.Fatalf("state changed after failed update: %+v, %v", got, err)
 	}
 
-	// Concurrent in-process updates serialize cleanly (count via UserID).
+	// Concurrent in-process updates serialize cleanly.
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Add(1)
@@ -184,7 +201,40 @@ func TestFileStorePermissionsAtomicityAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestStoreLockRespectsContextDeadline(t *testing.T) {
+	t.Parallel()
+
+	store := NewMemoryStore(Session{
+		BaseURL: "https://canvas.example.edu",
+		Token:   Token{AccessToken: "a"},
+	})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- store.Update(context.Background(), func(s *Session) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := store.Load(ctx)
+	close(release)
+	<-done
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded waiting on store lock, got %v", err)
+	}
+}
+
 func TestFileStoreCrossProcessLock(t *testing.T) {
+	if !fileStoreSupported {
+		t.Skip("FileStore unsupported on this platform")
+	}
 	if os.Getenv("CANVAS_AUTH_LOCK_HELPER") == "1" {
 		path := os.Getenv("CANVAS_AUTH_LOCK_PATH")
 		iters, _ := strconv.Atoi(os.Getenv("CANVAS_AUTH_LOCK_ITERS"))

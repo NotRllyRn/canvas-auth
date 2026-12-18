@@ -57,14 +57,14 @@ func DecodeBundle(bundle string) (Session, error) {
 		if raw, err = base64.RawURLEncoding.DecodeString(s); err != nil {
 			if raw, err = base64.URLEncoding.DecodeString(s); err != nil {
 				if raw, err = base64.StdEncoding.DecodeString(s); err != nil {
-					return Session{}, fmt.Errorf("canvasauth: decode bundle: %w", err)
+					return Session{}, errors.New("canvasauth: invalid bundle encoding")
 				}
 			}
 		}
 	}
 	var env bundleEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return Session{}, fmt.Errorf("canvasauth: invalid bundle JSON: %w", err)
+		return Session{}, errors.New("canvasauth: invalid bundle JSON")
 	}
 	if env.Version != bundleVersion {
 		return Session{}, fmt.Errorf("canvasauth: unsupported bundle version %d", env.Version)
@@ -75,9 +75,42 @@ func DecodeBundle(bundle string) (Session, error) {
 	return env.Session, nil
 }
 
-// MemoryStore stores a Session in process memory guarded by a mutex.
+// ctxLock is a cancelable single-holder in-process lock so waiters respect context deadlines.
+type ctxLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *ctxLock) init() {
+	l.once.Do(func() {
+		l.ch = make(chan struct{}, 1)
+	})
+}
+
+func (l *ctxLock) Lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.init()
+	select {
+	case l.ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-l.ch
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *ctxLock) Unlock() {
+	<-l.ch
+}
+
+// MemoryStore stores a Session in process memory guarded by a cancelable lock.
 type MemoryStore struct {
-	mu      sync.Mutex
+	lock    ctxLock
 	session Session
 	has     bool
 }
@@ -90,18 +123,31 @@ func NewMemoryStore(initial Session) *MemoryStore {
 	}
 }
 
-func (m *MemoryStore) Load(_ context.Context) (Session, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// String redacts stored session credentials.
+func (m *MemoryStore) String() string { return "MemoryStore{<redacted>}" }
+
+// GoString redacts stored session credentials for %#v formatting.
+func (m *MemoryStore) GoString() string { return m.String() }
+
+func (m *MemoryStore) Load(ctx context.Context) (Session, error) {
+	if err := m.lock.Lock(ctx); err != nil {
+		return Session{}, err
+	}
+	defer m.lock.Unlock()
 	if !m.has || m.session.Empty() {
 		return Session{}, ErrNotLoggedIn
 	}
 	return m.session, nil
 }
 
-func (m *MemoryStore) Update(_ context.Context, fn func(*Session) error) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *MemoryStore) Update(ctx context.Context, fn func(*Session) error) error {
+	if err := m.lock.Lock(ctx); err != nil {
+		return err
+	}
+	defer m.lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	draft := m.session
 	if !m.has {
 		draft = Session{}
@@ -117,7 +163,7 @@ func (m *MemoryStore) Update(_ context.Context, fn func(*Session) error) error {
 // EnvStore loads an initial Session from environment variables (CANVAS_AUTH_BUNDLE or
 // individual CANVAS_* variables) and keeps subsequent token refreshes in process memory.
 type EnvStore struct {
-	mu      sync.Mutex
+	lock    ctxLock
 	getenv  func(string) string
 	loaded  bool
 	session Session
@@ -131,6 +177,12 @@ func NewEnvStore(getenv func(string) string) *EnvStore {
 	}
 	return &EnvStore{getenv: getenv}
 }
+
+// String redacts stored session credentials.
+func (e *EnvStore) String() string { return "EnvStore{<redacted>}" }
+
+// GoString redacts stored session credentials for %#v formatting.
+func (e *EnvStore) GoString() string { return e.String() }
 
 func (e *EnvStore) ensureLoadedLocked() error {
 	if e.loaded {
@@ -146,9 +198,11 @@ func (e *EnvStore) ensureLoadedLocked() error {
 	return nil
 }
 
-func (e *EnvStore) Load(_ context.Context) (Session, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *EnvStore) Load(ctx context.Context) (Session, error) {
+	if err := e.lock.Lock(ctx); err != nil {
+		return Session{}, err
+	}
+	defer e.lock.Unlock()
 	if err := e.ensureLoadedLocked(); err != nil {
 		return Session{}, err
 	}
@@ -158,9 +212,14 @@ func (e *EnvStore) Load(_ context.Context) (Session, error) {
 	return e.session, nil
 }
 
-func (e *EnvStore) Update(_ context.Context, fn func(*Session) error) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *EnvStore) Update(ctx context.Context, fn func(*Session) error) error {
+	if err := e.lock.Lock(ctx); err != nil {
+		return err
+	}
+	defer e.lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := e.ensureLoadedLocked()
 	if err != nil && !errors.Is(err, ErrNotLoggedIn) {
 		return err
@@ -202,7 +261,7 @@ func sessionFromEnv(getenv func(string) string) (Session, error) {
 	if expiresRaw != "" {
 		parsed, err := time.Parse(time.RFC3339, expiresRaw)
 		if err != nil {
-			return Session{}, fmt.Errorf("canvasauth: invalid CANVAS_TOKEN_EXPIRY: %w", err)
+			return Session{}, errors.New("canvasauth: invalid CANVAS_TOKEN_EXPIRY (expected RFC3339)")
 		}
 		expiry = parsed.UTC()
 	}
@@ -232,7 +291,7 @@ func DefaultCredentialsPath() (string, error) {
 // FileStore persists a Session in a 0600 JSON file with atomic writes and cross-process locking.
 type FileStore struct {
 	Path string
-	mu   sync.Mutex
+	lock ctxLock
 }
 
 // NewFileStore returns a FileStore targeting path.
@@ -240,28 +299,38 @@ func NewFileStore(path string) *FileStore {
 	return &FileStore{Path: path}
 }
 
+// String formats FileStore without exposing credential contents.
+func (f *FileStore) String() string { return fmt.Sprintf("FileStore{path=%q}", f.Path) }
+
+// GoString formats FileStore without exposing credential contents for %#v formatting.
+func (f *FileStore) GoString() string { return f.String() }
+
 func (f *FileStore) lockPath() string {
 	return f.Path + ".lock"
 }
 
 func (f *FileStore) Load(ctx context.Context) (Session, error) {
-	if err := ctx.Err(); err != nil {
+	if !fileStoreSupported {
+		return Session{}, ErrUnsupportedPlatform
+	}
+	if err := f.lock.Lock(ctx); err != nil {
 		return Session{}, err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	defer f.lock.Unlock()
 	return f.readFile()
 }
 
-// Update acquires both an in-process mutex and a cross-process lock on a sibling lock file,
+// Update acquires both an in-process cancelable lock and a cross-process lock on a sibling lock file,
 // loads the latest session from disk, invokes fn, and atomically writes the updated session
 // on success. If fn returns an error, the on-disk file is untouched.
 func (f *FileStore) Update(ctx context.Context, fn func(*Session) error) error {
-	if err := ctx.Err(); err != nil {
+	if !fileStoreSupported {
+		return ErrUnsupportedPlatform
+	}
+	if err := f.lock.Lock(ctx); err != nil {
 		return err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	defer f.lock.Unlock()
 
 	dir := filepath.Dir(f.Path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -272,6 +341,10 @@ func (f *FileStore) Update(ctx context.Context, fn func(*Session) error) error {
 		return fmt.Errorf("canvasauth: acquire store lock: %w", err)
 	}
 	defer func() { _ = lock.Release() }()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	current, err := f.readFile()
 	if err != nil && !errors.Is(err, ErrNotLoggedIn) {
@@ -285,6 +358,20 @@ func (f *FileStore) Update(ctx context.Context, fn func(*Session) error) error {
 }
 
 func (f *FileStore) readFile() (Session, error) {
+	info, err := os.Lstat(f.Path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Session{}, ErrNotLoggedIn
+		}
+		return Session{}, fmt.Errorf("canvasauth: stat credentials: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return Session{}, errors.New("canvasauth: credentials path must be a regular file")
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return Session{}, fmt.Errorf("canvasauth: credentials file permissions %04o are too permissive (require 0600)", perm)
+	}
+
 	data, err := os.ReadFile(f.Path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -294,7 +381,7 @@ func (f *FileStore) readFile() (Session, error) {
 	}
 	var env bundleEnvelope
 	if err := json.Unmarshal(data, &env); err != nil {
-		return Session{}, fmt.Errorf("canvasauth: parse credentials: %w", err)
+		return Session{}, errors.New("canvasauth: parse credentials JSON failed")
 	}
 	if env.Version != bundleVersion {
 		return Session{}, fmt.Errorf("canvasauth: unsupported credentials version %d", env.Version)
@@ -348,10 +435,5 @@ func (f *FileStore) writeFileAtomic(dir string, s Session) error {
 	}
 	cleanup = false
 
-	// Best-effort directory sync for durability across power loss.
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return syncDir(dir)
 }

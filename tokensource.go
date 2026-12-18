@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,10 +32,15 @@ type TokenSourceConfig struct {
 	Now            func() time.Time
 }
 
+type tokenSnapshot struct {
+	baseURL     string
+	accessToken string
+}
+
 type refreshFlight struct {
-	done  chan struct{}
-	token string
-	err   error
+	done chan struct{}
+	snap tokenSnapshot
+	err  error
 }
 
 // RefreshingTokenSource coordinates in-process single-flight and cross-process store-locked
@@ -46,9 +53,11 @@ type RefreshingTokenSource struct {
 	now            func() time.Time
 
 	mu     sync.Mutex
-	cached Session
-	has    bool
 	flight *refreshFlight
+	// pending holds a rotated session whose network refresh succeeded but whose store write failed,
+	// so the rotated refresh token is retained and persisted on the next guarded retry instead of lost.
+	pending     *Session
+	pendingFrom string
 }
 
 // NewTokenSource creates a single-flight RefreshingTokenSource backed by cfg.Store.
@@ -81,49 +90,56 @@ func NewTokenSource(cfg TokenSourceConfig) (*RefreshingTokenSource, error) {
 	}, nil
 }
 
-// BaseURL returns the normalized Canvas origin for the stored session.
-func (ts *RefreshingTokenSource) BaseURL(ctx context.Context) (string, error) {
-	ts.mu.Lock()
-	if ts.has && ts.cached.BaseURL != "" {
-		u := ts.cached.BaseURL
-		ts.mu.Unlock()
-		return u, nil
-	}
-	ts.mu.Unlock()
+// String redacts internal credentials and pending rotations.
+func (ts *RefreshingTokenSource) String() string { return "RefreshingTokenSource{<redacted>}" }
 
+// GoString redacts internal credentials and pending rotations for %#v formatting.
+func (ts *RefreshingTokenSource) GoString() string { return ts.String() }
+
+// BaseURL returns the normalized Canvas origin for the current stored session.
+func (ts *RefreshingTokenSource) BaseURL(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	sess, err := ts.store.Load(ctx)
 	if err != nil {
 		return "", err
 	}
-	norm, err := normalizeOrigin(sess.BaseURL, ts.oauth.allowInsecureHTTP())
+	return normalizeOrigin(sess.BaseURL, ts.oauth.allowInsecureHTTP())
+}
+
+// Token returns a valid access token, reading current store state first (read-only when valid)
+// and refreshing once under lock only when missing, expiring, or a prior rotation awaits persistence.
+func (ts *RefreshingTokenSource) Token(ctx context.Context) (string, error) {
+	snap, err := ts.snapshot(ctx)
 	if err != nil {
 		return "", err
 	}
-	sess.BaseURL = norm
-
-	ts.mu.Lock()
-	if !ts.has {
-		ts.cached = sess
-		ts.has = true
-	}
-	ts.mu.Unlock()
-	return norm, nil
+	return snap.accessToken, nil
 }
 
-// Token returns a valid access token, refreshing once if missing or within expiry skew.
-func (ts *RefreshingTokenSource) Token(ctx context.Context) (string, error) {
+func (ts *RefreshingTokenSource) snapshot(ctx context.Context) (tokenSnapshot, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return tokenSnapshot{}, err
 	}
-	now := ts.now()
 
 	ts.mu.Lock()
-	if ts.has && ts.cached.Token.Valid(now, ts.skew) {
-		tok := ts.cached.Token.AccessToken
-		ts.mu.Unlock()
-		return tok, nil
-	}
+	hasPending := ts.pending != nil
 	ts.mu.Unlock()
+
+	if !hasPending {
+		sess, err := ts.store.Load(ctx)
+		if err != nil {
+			return tokenSnapshot{}, err
+		}
+		norm, err := normalizeOrigin(sess.BaseURL, ts.oauth.allowInsecureHTTP())
+		if err != nil {
+			return tokenSnapshot{}, err
+		}
+		if sess.Token.Valid(ts.now(), ts.skew) {
+			return tokenSnapshot{baseURL: norm, accessToken: sess.Token.AccessToken}, nil
+		}
+	}
 
 	return ts.refreshSingleFlight(ctx, "")
 }
@@ -135,36 +151,27 @@ func (ts *RefreshingTokenSource) RefreshAfter401(ctx context.Context, rejectedTo
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	now := ts.now()
-
-	ts.mu.Lock()
-	if ts.has && ts.cached.Token.AccessToken != "" &&
-		ts.cached.Token.AccessToken != rejectedToken &&
-		ts.cached.Token.Valid(now, ts.skew) {
-		tok := ts.cached.Token.AccessToken
-		ts.mu.Unlock()
-		return tok, nil
+	snap, err := ts.refreshSingleFlight(ctx, rejectedToken)
+	if err != nil {
+		return "", err
 	}
-	ts.mu.Unlock()
-
-	return ts.refreshSingleFlight(ctx, rejectedToken)
+	// If we joined a concurrent normal Token() flight that reused the still-unexpired
+	// rejectedToken, force one fresh rotation so we never hand back the rejected token.
+	if rejectedToken != "" && snap.accessToken == rejectedToken {
+		snap, err = ts.refreshSingleFlight(ctx, rejectedToken)
+		if err != nil {
+			return "", err
+		}
+	}
+	return snap.accessToken, nil
 }
 
-func (ts *RefreshingTokenSource) refreshSingleFlight(ctx context.Context, rejectedToken string) (string, error) {
+func (ts *RefreshingTokenSource) refreshSingleFlight(ctx context.Context, rejectedToken string) (tokenSnapshot, error) {
 	ts.mu.Lock()
 	if ts.flight != nil {
 		fl := ts.flight
 		ts.mu.Unlock()
 		return waitForFlight(ctx, fl)
-	}
-
-	// Re-check cache after acquiring mutex in case another flight just finished.
-	now := ts.now()
-	if ts.has && ts.cached.Token.Valid(now, ts.skew) &&
-		(rejectedToken == "" || ts.cached.Token.AccessToken != rejectedToken) {
-		tok := ts.cached.Token.AccessToken
-		ts.mu.Unlock()
-		return tok, nil
 	}
 
 	fl := &refreshFlight{done: make(chan struct{})}
@@ -177,10 +184,10 @@ func (ts *RefreshingTokenSource) refreshSingleFlight(ctx context.Context, reject
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ts.refreshTimeout)
 		defer cancel()
 
-		tok, err := ts.refreshUnderStoreLock(refreshCtx, rejectedToken)
+		snap, err := ts.refreshUnderStoreLock(refreshCtx, rejectedToken)
 
 		ts.mu.Lock()
-		fl.token = tok
+		fl.snap = snap
 		fl.err = err
 		ts.flight = nil
 		close(fl.done)
@@ -190,18 +197,30 @@ func (ts *RefreshingTokenSource) refreshSingleFlight(ctx context.Context, reject
 	return waitForFlight(ctx, fl)
 }
 
-func waitForFlight(ctx context.Context, fl *refreshFlight) (string, error) {
+func waitForFlight(ctx context.Context, fl *refreshFlight) (tokenSnapshot, error) {
 	select {
 	case <-fl.done:
-		return fl.token, fl.err
+		return fl.snap, fl.err
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return tokenSnapshot{}, ctx.Err()
 	}
 }
 
-func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, rejectedToken string) (string, error) {
-	var finalSession Session
-	var networkRefreshed bool
+func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, rejectedToken string) (tokenSnapshot, error) {
+	ts.mu.Lock()
+	var pendingCopy *Session
+	var pendingFrom string
+	if ts.pending != nil {
+		cp := *ts.pending
+		pendingCopy = &cp
+		pendingFrom = ts.pendingFrom
+	}
+	ts.mu.Unlock()
+
+	var finalSnap tokenSnapshot
+	var rotated *Session
+	var rotatedFrom string
+	var consumedPending bool
 
 	err := ts.store.Update(ctx, func(s *Session) error {
 		if s.Empty() {
@@ -213,39 +232,64 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		}
 		s.BaseURL = norm
 
-		// Another process or goroutine may already have refreshed on disk.
+		// If a previous rotation succeeded over the network but failed to persist,
+		// commit it now if the store still holds the pre-rotation refresh token.
+		if pendingCopy != nil {
+			if s.BaseURL == pendingCopy.BaseURL &&
+				s.ClientID == pendingCopy.ClientID &&
+				s.Token.RefreshToken == pendingFrom {
+				*s = *pendingCopy
+				consumedPending = true
+			} else {
+				// Store was replaced or rotated elsewhere; drop stale pending state.
+				consumedPending = true
+			}
+		}
+
+		// Another process or goroutine (or committed pending rotation) may already have
+		// produced a valid token different from rejectedToken.
 		if s.Token.Valid(ts.now(), ts.skew) &&
 			(rejectedToken == "" || s.Token.AccessToken != rejectedToken) {
-			finalSession = *s
+			finalSnap = tokenSnapshot{baseURL: s.BaseURL, accessToken: s.Token.AccessToken}
 			return nil
 		}
 
+		prevRefresh := s.Token.RefreshToken
 		refreshed, err := ts.oauth.Refresh(ctx, *s)
 		if err != nil {
 			return err
 		}
 		*s = refreshed
-		finalSession = refreshed
-		networkRefreshed = true
+		cp := refreshed
+		rotated = &cp
+		rotatedFrom = prevRefresh
+		finalSnap = tokenSnapshot{baseURL: refreshed.BaseURL, accessToken: refreshed.Token.AccessToken}
 		return nil
 	})
 	if err != nil {
-		if networkRefreshed {
-			return "", fmt.Errorf("canvasauth: token refreshed but failed to persist: %w", err)
+		if rotated != nil {
+			// Retain rotated session in memory so the next retry can persist it without losing the refresh token.
+			ts.mu.Lock()
+			ts.pending = rotated
+			ts.pendingFrom = rotatedFrom
+			ts.mu.Unlock()
+			return tokenSnapshot{}, fmt.Errorf("canvasauth: token refreshed but failed to persist: %w", err)
 		}
-		return "", err
+		return tokenSnapshot{}, err
 	}
 
-	ts.mu.Lock()
-	ts.cached = finalSession
-	ts.has = true
-	ts.mu.Unlock()
-	return finalSession.Token.AccessToken, nil
+	if consumedPending || rotated != nil {
+		ts.mu.Lock()
+		ts.pending = nil
+		ts.pendingFrom = ""
+		ts.mu.Unlock()
+	}
+	return finalSnap, nil
 }
 
 // Transport returns an http.RoundTripper that attaches Authorization: Bearer <token>
-// ONLY to requests targeting the exact Canvas BaseURL origin. Requests to any other
-// origin (e.g., redirected S3/CDN downloads) never receive Canvas credentials.
+// ONLY to requests targeting the exact Canvas BaseURL origin from the same session snapshot.
+// Requests to any other origin have Authorization and Cookie headers stripped case-insensitively.
 func (ts *RefreshingTokenSource) Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -257,30 +301,63 @@ func (ts *RefreshingTokenSource) Transport(base http.RoundTripper) http.RoundTri
 }
 
 type authTransport struct {
-	source TokenSource
+	source *RefreshingTokenSource
 	base   http.RoundTripper
 }
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	baseURLStr, err := t.source.BaseURL(req.Context())
+	if req == nil || req.URL == nil {
+		return nil, errors.New("canvasauth: nil request or URL")
+	}
+
+	// Atomically obtain (origin, accessToken) from one session snapshot so tenant replacement
+	// can never attach tenant B's bearer token to a request targeting tenant A.
+	snap, err := t.source.snapshot(req.Context())
 	if err != nil {
+		closeReqBody(req)
 		return nil, err
 	}
-	baseU, err := parseAbsoluteURL(baseURLStr, true)
+	baseU, err := parseAbsoluteURL(snap.baseURL, t.source.oauth.allowInsecureHTTP())
 	if err != nil {
+		closeReqBody(req)
 		return nil, err
 	}
 
 	clone := req.Clone(req.Context())
+	if clone.Header == nil {
+		clone.Header = make(http.Header)
+	}
+
 	if !sameOriginURL(clone.URL, baseU) {
-		clone.Header.Del("Authorization")
+		stripHeaderCaseInsensitive(clone.Header, "Authorization", "Cookie")
 		return t.base.RoundTrip(clone)
 	}
 
-	tok, err := t.source.Token(req.Context())
-	if err != nil {
-		return nil, err
+	// Reject conflicting Host header authority before attaching credentials.
+	if clone.Host != "" && normalizeHostPort(strings.ToLower(clone.URL.Scheme), clone.Host) != normalizeHostPort(strings.ToLower(clone.URL.Scheme), clone.URL.Host) {
+		closeReqBody(req)
+		return nil, errors.New("canvasauth: request Host header conflicts with URL authority")
 	}
-	clone.Header.Set("Authorization", "Bearer "+tok)
+
+	stripHeaderCaseInsensitive(clone.Header, "Authorization")
+	clone.Header.Set("Authorization", "Bearer "+snap.accessToken)
 	return t.base.RoundTrip(clone)
+}
+
+func stripHeaderCaseInsensitive(h http.Header, names ...string) {
+	for k := range h {
+		for _, target := range names {
+			if strings.EqualFold(k, target) {
+				delete(h, k)
+				break
+			}
+		}
+	}
+}
+
+func closeReqBody(req *http.Request) {
+	if req != nil && req.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(req.Body, 0))
+		_ = req.Body.Close()
+	}
 }

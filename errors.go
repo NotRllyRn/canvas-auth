@@ -16,7 +16,24 @@ var (
 	ErrNotLoggedIn = errors.New("canvasauth: not logged in")
 	// ErrReauthRequired indicates stored credentials were rejected or revoked and interactive login is needed.
 	ErrReauthRequired = errors.New("canvasauth: reauthentication required")
+	// ErrUnsupportedPlatform indicates FileStore cannot enforce private permissions or OS-managed locking on this OS.
+	ErrUnsupportedPlatform = errors.New("canvasauth: file store unsupported on this platform; use EnvStore or MemoryStore")
 )
+
+// knownOAuthErrors maps allowlisted RFC 6749 OAuth2 error codes to fixed non-secret descriptions
+// so provider error responses can never echo credentials or tokens into logs.
+var knownOAuthErrors = map[string]string{
+	"invalid_request":           "invalid OAuth request",
+	"invalid_client":            "invalid OAuth client",
+	"invalid_grant":             "authorization grant is invalid or expired",
+	"unauthorized_client":       "OAuth client is not authorized",
+	"unsupported_grant_type":    "unsupported OAuth grant type",
+	"invalid_scope":             "requested OAuth scope is invalid",
+	"access_denied":             "authorization denied",
+	"server_error":              "OAuth server error",
+	"temporarily_unavailable":   "OAuth server temporarily unavailable",
+	"unsupported_response_type": "unsupported OAuth response type",
+}
 
 // AuthError describes an OAuth2 protocol or authorization failure without exposing secrets.
 type AuthError struct {
@@ -81,7 +98,8 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
-// parseOAuthErrorBody extracts only standard non-secret OAuth error fields from a bounded response body.
+// parseOAuthErrorBody extracts only allowlisted RFC 6749 error codes with fixed descriptions
+// so untrusted provider bodies cannot echo secrets into logs or error messages.
 func parseOAuthErrorBody(r io.Reader) (code, desc string) {
 	if r == nil {
 		return "", ""
@@ -91,18 +109,23 @@ func parseOAuthErrorBody(r io.Reader) (code, desc string) {
 		return "", ""
 	}
 	var payload struct {
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-		Message          string `json:"message"`
+		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return "", ""
 	}
-	desc = payload.ErrorDescription
-	if desc == "" {
-		desc = payload.Message
+	return sanitizeOAuthErrorCode(payload.Error)
+}
+
+func sanitizeOAuthErrorCode(raw string) (code, desc string) {
+	c := strings.ToLower(strings.TrimSpace(raw))
+	if c == "" {
+		return "", ""
 	}
-	return strings.TrimSpace(payload.Error), strings.TrimSpace(desc)
+	if fixed, ok := knownOAuthErrors[c]; ok {
+		return c, fixed
+	}
+	return "oauth_error", "OAuth provider returned an error"
 }
 
 func requestIDFromHeader(h http.Header) string {

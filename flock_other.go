@@ -1,50 +1,19 @@
-//go:build !unix
+//go:build !(linux || darwin || freebsd || netbsd || openbsd || dragonfly)
 
 package canvasauth
 
-import (
-	"context"
-	"errors"
-	"os"
-	"time"
-)
+import "context"
 
-const staleLockAge = 2 * time.Minute
+// FileStore requires private file permissions (0600) and kernel-managed cross-process
+// locks. Platforms without POSIX chmod + flock must use EnvStore or MemoryStore.
+const fileStoreSupported = false
 
-type fileLock struct {
-	path string
+type fileLock struct{}
+
+func acquireFileLock(_ context.Context, _ string) (*fileLock, error) {
+	return nil, ErrUnsupportedPlatform
 }
 
-func acquireFileLock(ctx context.Context, lockPath string) (*fileLock, error) {
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			return &fileLock{path: lockPath}, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > staleLockAge {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-}
+func (*fileLock) Release() error { return nil }
 
-func (l *fileLock) Release() error {
-	if l == nil || l.path == "" {
-		return nil
-	}
-	err := os.Remove(l.path)
-	l.path = ""
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
+func syncDir(_ string) error { return ErrUnsupportedPlatform }

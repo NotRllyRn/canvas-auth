@@ -1,14 +1,17 @@
-//go:build unix
+//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly
 
 package canvasauth
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 	"time"
 )
+
+const fileStoreSupported = true
 
 type fileLock struct {
 	f *os.File
@@ -46,6 +49,19 @@ func (l *fileLock) Release() error {
 	l.f = nil
 	if errUnlock != nil {
 		return errUnlock
+	}
+	return errClose
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("canvasauth: open config dir for sync: %w", err)
+	}
+	errSync := d.Sync()
+	errClose := d.Close()
+	if errSync != nil && !errors.Is(errSync, syscall.EINVAL) && !errors.Is(errSync, syscall.EROFS) {
+		return fmt.Errorf("canvasauth: sync config dir: %w", errSync)
 	}
 	return errClose
 }
