@@ -24,7 +24,7 @@ type AuthSnapshot struct {
 	BaseURL     string
 	ClientID    string
 	UserID      int64
-	AccountID   string // opaque non-secret continuity key ("user:<id>" or hashed grant)
+	GrantID     string // non-secret continuity key stable across refresh-token rotation
 	AccessToken string
 }
 
@@ -34,13 +34,16 @@ func (s AuthSnapshot) String() string {
 		s.BaseURL, s.ClientID, s.UserID, redactPresence(s.AccessToken))
 }
 
-func sessionAccountID(s Session) string {
-	if s.UserID > 0 {
-		return fmt.Sprintf("user:%d", s.UserID)
+func sessionGrantID(s Session) string {
+	if s.GrantID != "" {
+		return s.GrantID
 	}
 	if s.Token.RefreshToken != "" {
 		sum := sha256.Sum256([]byte(s.BaseURL + "\x00" + s.ClientID + "\x00" + s.Token.RefreshToken))
 		return "grant:" + hex.EncodeToString(sum[:12])
+	}
+	if s.UserID > 0 {
+		return fmt.Sprintf("user:%d", s.UserID)
 	}
 	return ""
 }
@@ -179,7 +182,7 @@ func (ts *RefreshingTokenSource) Snapshot(ctx context.Context) (AuthSnapshot, er
 				BaseURL:     norm,
 				ClientID:    sess.ClientID,
 				UserID:      sess.UserID,
-				AccountID:   sessionAccountID(sess),
+				GrantID:     sessionGrantID(sess),
 				AccessToken: sess.Token.AccessToken,
 			}, nil
 		}
@@ -311,13 +314,12 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 				BaseURL:     s.BaseURL,
 				ClientID:    s.ClientID,
 				UserID:      s.UserID,
-				AccountID:   sessionAccountID(*s),
+				GrantID:     sessionGrantID(*s),
 				AccessToken: s.Token.AccessToken,
 			}
 			return nil
 		}
 
-		prevAccountID := sessionAccountID(*s)
 		refreshed, err := ts.oauth.Refresh(ctx, *s)
 		if err != nil {
 			return err
@@ -327,16 +329,11 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		rotated = &cp
 		rotatedPrevRefresh = durableRefresh
 		rotatedPrevAccess = durableAccess
-		acctID := sessionAccountID(refreshed)
-		if refreshed.UserID == 0 && prevAccountID != "" {
-			// Preserve grant continuity across refresh_token rotation when UserID is not returned.
-			acctID = prevAccountID
-		}
 		finalSnap = AuthSnapshot{
 			BaseURL:     refreshed.BaseURL,
 			ClientID:    refreshed.ClientID,
 			UserID:      refreshed.UserID,
-			AccountID:   acctID,
+			GrantID:     sessionGrantID(refreshed),
 			AccessToken: refreshed.Token.AccessToken,
 		}
 		return nil

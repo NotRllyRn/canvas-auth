@@ -127,7 +127,8 @@ func buildStorageHTTPClient(supplied *http.Client, allowPrivate bool) (*http.Cli
 		}
 		if !allowPrivate {
 			// Build a fresh HTTP/1.1 transport with no Proxy, DialTLS, or TLSNextProto callbacks
-			// so every HTTP and HTTPS storage connection MUST pass through safePublicDialContext.
+			// and ALPN locked to http/1.1 so every HTTP and HTTPS connection MUST pass through safePublicDialContext.
+			tr.TLSClientConfig = cloneTLSForHTTP1(tr.TLSClientConfig)
 			tr.Proxy = nil
 			tr.ForceAttemptHTTP2 = false
 			tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
@@ -514,25 +515,26 @@ func sameAccountOrigin(a, b AuthSnapshot) bool {
 	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID {
 		return false
 	}
-	if a.UserID != 0 || b.UserID != 0 {
+	if a.UserID != 0 && b.UserID != 0 {
 		return a.UserID == b.UserID
 	}
-	// When UserID is 0, require matching non-empty AccountID so unknown account continuity fails closed.
-	return a.AccountID != "" && a.AccountID == b.AccountID
+	// If either side has UserID == 0 (e.g. EnvStore without UserID, or learning UserID on refresh),
+	// require matching non-empty GrantID (stable across refresh_token rotation).
+	return a.GrantID != "" && a.GrantID == b.GrantID
 }
 
 func sameSessionIdentity(a, b AuthSnapshot) bool {
-	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID || a.UserID != b.UserID {
+	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID {
 		return false
 	}
-	if a.UserID != 0 {
+	if a.UserID != 0 && b.UserID != 0 {
+		return a.UserID == b.UserID
+	}
+	if a.GrantID != "" && a.GrantID == b.GrantID {
 		return true
 	}
-	if a.AccountID != "" && a.AccountID == b.AccountID {
-		return true
-	}
-	// Fallback when neither UserID nor AccountID is set: require identical bearer token.
-	return a.AccessToken != "" && a.AccessToken == b.AccessToken
+	// Fallback when neither UserID nor GrantID is set: require identical bearer token.
+	return a.UserID == b.UserID && a.AccessToken != "" && a.AccessToken == b.AccessToken
 }
 
 // paramPair preserves exact JSON key order for S3/InstFS pre-signed multipart uploads.
@@ -924,8 +926,8 @@ func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap AuthSnapshot, c
 	return f, nil
 }
 
-// oneShotCanvasHTTPClient disables keep-alives and HTTP/2 on cloned *http.Transport so Go's
-// transport cannot transparently replay a mutating finalization request on a reused socket.
+// oneShotCanvasHTTPClient disables keep-alives and HTTP/2 (including ALPN NextProtos) on
+// cloned *http.Transport so Go never negotiates h2 while sending HTTP/1.1 or replays on a pooled socket.
 func (c *Client) oneShotCanvasHTTPClient() *http.Client {
 	cp := *c.httpClient
 	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -937,6 +939,7 @@ func (c *Client) oneShotCanvasHTTPClient() *http.Client {
 			cl := def.Clone()
 			cl.DisableKeepAlives = true
 			cl.ForceAttemptHTTP2 = false
+			cl.TLSClientConfig = cloneTLSForHTTP1(cl.TLSClientConfig)
 			cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 			cp.Transport = cl
 		}
@@ -944,10 +947,22 @@ func (c *Client) oneShotCanvasHTTPClient() *http.Client {
 		cl := tr.Clone()
 		cl.DisableKeepAlives = true
 		cl.ForceAttemptHTTP2 = false
+		cl.TLSClientConfig = cloneTLSForHTTP1(cl.TLSClientConfig)
 		cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 		cp.Transport = cl
 	}
 	return &cp
+}
+
+func cloneTLSForHTTP1(base *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	cfg.NextProtos = []string{"http/1.1"}
+	return cfg
 }
 
 func buildMultipartEnvelope(boundary string, params []paramPair, fileParam, filename, contentType string) (prefix, suffix []byte, err error) {

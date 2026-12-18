@@ -62,6 +62,7 @@ type Session struct {
 	ClientID     string `json:"client_id"`
 	ClientSecret string `json:"client_secret"`
 	RedirectURI  string `json:"redirect_uri,omitempty"`
+	GrantID      string `json:"grant_id,omitempty"` // non-secret stable continuity ID across token rotations
 	Token        Token  `json:"token"`
 	UserID       int64  `json:"user_id,omitempty"`
 	UserName     string `json:"user_name,omitempty"`
@@ -547,6 +548,11 @@ func (o *OAuthClient) Refresh(ctx context.Context, current Session) (Session, er
 
 	updated := current
 	updated.BaseURL = baseURL
+	if updated.GrantID == "" {
+		// Pin GrantID to the pre-rotation session before replacing refresh_token so continuity
+		// survives refresh-token rotation and newly learned UserID values.
+		updated.GrantID = sessionGrantID(current)
+	}
 	updated.Token.AccessToken = tr.AccessToken
 	if tr.RefreshToken != "" {
 		updated.Token.RefreshToken = tr.RefreshToken

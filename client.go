@@ -192,9 +192,30 @@ func (c *Client) doCanvasURL(
 	token := snap.AccessToken
 
 	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
+		reqBody := body
+		var contentLen int64 = -1
+		if !canRetry401 && body != nil {
+			// Prevent http.NewRequestWithContext from auto-attaching GetBody on *bytes.Reader /
+			// *strings.Reader, which Go's HTTP/2 transport uses to replay POSTs on peer errors.
+			switch v := body.(type) {
+			case *bytes.Reader:
+				contentLen = int64(v.Len())
+			case *strings.Reader:
+				contentLen = int64(v.Len())
+			case *bytes.Buffer:
+				contentLen = int64(v.Len())
+			}
+			reqBody = nonReplayableReader{r: body}
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("canvasauth: build request: %w", sanitizeTransportErr(err))
+		}
+		if !canRetry401 && body != nil {
+			req.GetBody = nil
+			if contentLen >= 0 {
+				req.ContentLength = contentLen
+			}
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", "application/json")
@@ -445,3 +466,11 @@ func cloneQuery(q url.Values) url.Values {
 }
 
 func formatInt64(v int64) string { return strconv.FormatInt(v, 10) }
+
+// nonReplayableReader hides *bytes.Reader / *strings.Reader concrete types from
+// http.NewRequestWithContext so Go's HTTP/2 transport cannot auto-replay mutating POSTs.
+type nonReplayableReader struct {
+	r io.Reader
+}
+
+func (n nonReplayableReader) Read(p []byte) (int, error) { return n.r.Read(p) }

@@ -283,7 +283,7 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 	var receivedFileName string
 	var receivedFileBytes []byte
 	var receivedContentLength int64
-	var confirmAttempts atomic.Int32
+	var confirmAttempts, arbRouteHits atomic.Int32
 
 	storageSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		storageAuth = r.Header.Get("Authorization")
@@ -381,6 +381,9 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 		case "/api/v1/files/401/create_success":
 			confirmAttempts.Add(1)
 			http.Error(w, `{}`, http.StatusUnauthorized)
+		case "/api/v1/courses/10/assignments/20/submissions":
+			arbRouteHits.Add(1)
+			http.Error(w, `{}`, http.StatusOK)
 		case "/api/v1/users/self/files":
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-201","upload_params":{"k":"v"}}`))
 		case "/api/v1/folders/9/files":
@@ -465,8 +468,11 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 	}); err == nil {
 		t.Fatal("expected arbitrary same-origin non-create_success confirmation POST rejection")
 	}
+	if arbRouteHits.Load() != 0 {
+		t.Fatalf("forbidden non-create_success confirmation POST reached server %d times", arbRouteHits.Load())
+	}
 
-	// Branch D: Confirmation GET must NOT replay on 401.
+	// Branch D: Confirmation POST must NOT replay on 401.
 	confirm401Path, _ := CourseFilesUploadPath(11)
 	if _, err := client.Upload(context.Background(), UploadRequest{
 		InitPath: confirm401Path,
@@ -477,7 +483,7 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 		t.Fatal("expected 401 on confirm")
 	}
 	if confirmAttempts.Load() != 1 {
-		t.Fatalf("confirm GET replayed %d times", confirmAttempts.Load())
+		t.Fatalf("confirm POST replayed %d times", confirmAttempts.Load())
 	}
 
 	// Branch E: Early 201 response when body is not yet consumed must FAIL, not report false success!
@@ -875,6 +881,101 @@ func TestDownload401RefreshRejectsSameOriginAccountSwitch(t *testing.T) {
 	}
 	if downloadHits.Load() != 1 {
 		t.Fatalf("retried download with unknown account continuity (%d hits)", downloadHits.Load())
+	}
+}
+
+func TestHTTP2TLSConfirmationAndDownloadWithRotatedRefreshAndLearnedUserID(t *testing.T) {
+	t.Parallel()
+
+	var canvasH2 *httptest.Server
+	storageSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Redirect(w, r, canvasH2.URL+"/api/v1/files/321/create_success", http.StatusFound)
+	}))
+	defer storageSrv.Close()
+
+	canvasH2 = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/oauth2/token":
+			// Rotate refresh_token AND report newly learned user.id = 42.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "fresh-tok-2",
+				"refresh_token": "rotated-ref-2",
+				"expires_in":    3600,
+				"user":          map[string]any{"id": 42, "name": "Ada"},
+			})
+		case "/api/v1/courses/10/files":
+			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/put","upload_params":{"k":"v"}}`))
+		case "/api/v1/files/321/create_success":
+			if r.Method != http.MethodPost {
+				http.Error(w, "want POST", http.StatusMethodNotAllowed)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 321, "display_name": "h2.txt"})
+		case "/api/v1/files/321":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           321,
+				"display_name": "h2.txt",
+				"size":         5,
+				"url":          canvasH2.URL + "/files/321/download",
+			})
+		case "/files/321/download":
+			if r.Header.Get("Authorization") != "Bearer fresh-tok-2" {
+				http.Error(w, `{}`, http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte("hello"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	canvasH2.EnableHTTP2 = true
+	canvasH2.StartTLS()
+	defer canvasH2.Close()
+
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	store := NewMemoryStore(Session{
+		BaseURL:      canvasH2.URL,
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		UserID:       0, // starts without UserID
+		Token:        Token{AccessToken: "stale-tok-1", RefreshToken: "orig-ref-1", Expiry: now.Add(time.Hour)},
+	})
+	ts, err := NewTokenSource(TokenSourceConfig{
+		Store: store,
+		OAuth: &OAuthClient{HTTPClient: canvasH2.Client(), Now: func() time.Time { return now }},
+		Now:   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewTokenSource: %v", err)
+	}
+	client, err := NewClient(ClientConfig{
+		TokenSource:         ts,
+		HTTPClient:          canvasH2.Client(),
+		StorageHTTPClient:   storageSrv.Client(),
+		AllowPrivateStorage: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1) Upload confirmation against HTTP/2-enabled TLS server succeeds cleanly (ALPN negotiated http/1.1).
+	initPath, _ := CourseFilesUploadPath(10)
+	f, err := client.Upload(context.Background(), UploadRequest{
+		InitPath: initPath,
+		Name:     "h2.txt",
+		Size:     5,
+		Body:     strings.NewReader("hello"),
+	})
+	if err != nil || f.ID != 321 {
+		t.Fatalf("Upload against HTTP/2 TLS server failed: f=%+v err=%v", f, err)
+	}
+
+	// 2) DownloadFile starting with UserID=0 succeeds across 401 refresh that rotates refresh_token AND learns UserID=42.
+	var buf bytes.Buffer
+	meta, err := client.DownloadFile(context.Background(), 321, &buf)
+	if err != nil || buf.String() != "hello" || meta.BytesWritten != 5 {
+		t.Fatalf("DownloadFile across refresh rotation + learned UserID failed: meta=%+v body=%q err=%v", meta, buf.String(), err)
 	}
 }
 
