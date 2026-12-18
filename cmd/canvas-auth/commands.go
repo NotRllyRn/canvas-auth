@@ -243,9 +243,8 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	fs := flag.NewFlagSet("bundle", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	var outPath string
-	var unsafeStdout, force bool
-	fs.StringVar(&outPath, "out", "", "write bundle atomically to a 0600 file")
-	fs.BoolVar(&force, "force", false, "overwrite existing --out file")
+	var unsafeStdout bool
+	fs.StringVar(&outPath, "out", "", "write bundle atomically to a new 0600 file (refuses overwrite)")
 	fs.BoolVar(&unsafeStdout, "unsafe-stdout", false, "explicitly allow writing secret bundle to stdout")
 	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
@@ -253,9 +252,6 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	}
 	if len(pos) > 0 {
 		return usageError{msg: "bundle takes no positional arguments"}
-	}
-	if outPath == "" && force {
-		return usageError{msg: "--force requires --out"}
 	}
 	if outPath == "" && !unsafeStdout {
 		return usageError{msg: "refusing to write secret bundle to stdout without --unsafe-stdout (use --out PATH or pass --unsafe-stdout)"}
@@ -281,7 +277,6 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	if outPath != "" {
 		return writeFileAtomic(outPath, writeFileOpts{
 			private:        true,
-			force:          force,
 			protectedPaths: protected,
 		}, func(w io.Writer) error {
 			_, err := io.WriteString(w, encoded+"\n")
@@ -678,11 +673,9 @@ func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) erro
 	fs.SetOutput(a.stderr)
 	var fileID int64
 	var outPath, outDir string
-	var force bool
 	fs.Int64Var(&fileID, "file", 0, "Canvas file ID")
-	fs.StringVar(&outPath, "out", "", "exact output file path (written atomically)")
-	fs.StringVar(&outDir, "dir", "", "output directory (filename derived safely from Canvas metadata)")
-	fs.BoolVar(&force, "force", false, "overwrite existing output file")
+	fs.StringVar(&outPath, "out", "", "exact output file path (written atomically; refuses overwrite)")
+	fs.StringVar(&outDir, "dir", "", "output directory (filename derived safely from Canvas metadata; refuses overwrite)")
 	pos, setFlags, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		return err
@@ -691,7 +684,7 @@ func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) erro
 		return usageError{msg: "--file must be a positive Canvas file ID"}
 	}
 	if len(pos) > 1 || (setFlags["file"] && len(pos) > 0) {
-		return usageError{msg: "usage: download <file-id> --out <path> | --dir <dir> [--force]"}
+		return usageError{msg: "usage: download <file-id> --out <path> | --dir <dir>"}
 	}
 	if !setFlags["file"] && len(pos) == 1 {
 		parsed, err := strconv.ParseInt(pos[0], 10, 64)
@@ -714,7 +707,6 @@ func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) erro
 
 	opts := writeFileOpts{
 		private:        false,
-		force:          force,
 		protectedPaths: protectedStorePaths(source, storeFilePath),
 	}
 

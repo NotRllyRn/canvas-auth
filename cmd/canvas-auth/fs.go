@@ -13,7 +13,6 @@ import (
 
 type writeFileOpts struct {
 	private        bool
-	force          bool
 	protectedPaths []string
 }
 
@@ -33,63 +32,102 @@ func randomTempName() (string, error) {
 	return ".canvas-auth-out-" + hex.EncodeToString(rnd[:]) + ".tmp", nil
 }
 
-// splitRawPath splits an uncleaned path into (isAbs, volume, dirParts, leaf) without collapsing
-// "symlink/.." lexically or dropping a terminal "." segment (e.g. "file/." is rejected).
-func splitRawPath(raw string) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
-	if raw == "" || strings.HasSuffix(raw, string(filepath.Separator)) || (filepath.Separator != '/' && strings.HasSuffix(raw, "/")) {
-		return false, "", nil, "", usageError{msg: "path must name a file"}
+// validateRawPathSemantics rejects empty, drive-relative (e.g. "C:foo"), and Windows
+// root-relative (e.g. "\foo" without volume) paths so volume/root semantics can never be lost.
+func validateRawPathSemantics(raw string, isWindows bool) (isAbs bool, vol string, rest string, err error) {
+	if strings.TrimSpace(raw) == "" {
+		return false, "", "", usageError{msg: "path is empty"}
 	}
+	if isWindows {
+		// Detect drive letter prefix like "C:" or UNC prefix "\\server\share".
+		if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
+			vol = raw[:2]
+			rest = raw[2:]
+			if !strings.HasPrefix(rest, `\`) && !strings.HasPrefix(rest, "/") {
+				return false, "", "", usageError{msg: "drive-relative paths are not supported"}
+			}
+			isAbs = true
+			rest = strings.TrimLeft(rest, `\/`)
+			return isAbs, vol, rest, nil
+		}
+		if strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, "//") {
+			return false, "", "", usageError{msg: "UNC paths are not supported"}
+		}
+		if strings.HasPrefix(raw, `\`) || strings.HasPrefix(raw, "/") {
+			return false, "", "", usageError{msg: "root-relative paths without a drive letter are not supported"}
+		}
+		return false, "", raw, nil
+	}
+
 	vol = filepath.VolumeName(raw)
-	rest := strings.TrimPrefix(raw, vol)
+	rest = strings.TrimPrefix(raw, vol)
 	isAbs = filepath.IsAbs(raw)
 	if isAbs {
 		rest = strings.TrimLeft(rest, string(filepath.Separator)+"/")
 	}
+	return isAbs, vol, rest, nil
+}
+
+func splitRawPathForOS(raw string, isWindows bool) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
+	if raw == "" || strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, `\`) {
+		return false, "", nil, "", usageError{msg: "path must name a file"}
+	}
+	isAbs, vol, rest, err := validateRawPathSemantics(raw, isWindows)
+	if err != nil {
+		return false, "", nil, "", err
+	}
 	rawParts := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == filepath.Separator || r == '/'
+		return r == '/' || (isWindows && r == '\\')
 	})
 	if len(rawParts) == 0 {
 		return false, "", nil, "", usageError{msg: "path must name a file"}
 	}
-	// Check the raw final segment BEFORE skipping "." so "file/." cannot silently target "file".
+	// Inspect the raw final segment BEFORE skipping "." so "file/." cannot target "file".
 	lastRaw := rawParts[len(rawParts)-1]
 	if lastRaw == "." || lastRaw == ".." {
 		return false, "", nil, "", usageError{msg: "path must name a file"}
 	}
-	leaf = lastRaw
 	for _, p := range rawParts[:len(rawParts)-1] {
 		if p == "" || p == "." {
 			continue
 		}
+		if p == ".." {
+			return false, "", nil, "", usageError{msg: "path must not contain '..' segments"}
+		}
 		dirParts = append(dirParts, p)
 	}
-	return isAbs, vol, dirParts, leaf, nil
+	return isAbs, vol, dirParts, lastRaw, nil
 }
 
-// splitRawDir splits an uncleaned directory path into (isAbs, volume, dirParts).
-func splitRawDir(raw string) (isAbs bool, vol string, dirParts []string, err error) {
-	if strings.TrimSpace(raw) == "" {
-		return false, "", nil, usageError{msg: "directory path is empty"}
-	}
-	vol = filepath.VolumeName(raw)
-	rest := strings.TrimPrefix(raw, vol)
-	isAbs = filepath.IsAbs(raw)
-	if isAbs {
-		rest = strings.TrimLeft(rest, string(filepath.Separator)+"/")
+func splitRawPath(raw string) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
+	return splitRawPathForOS(raw, runtime.GOOS == "windows")
+}
+
+func splitRawDirForOS(raw string, isWindows bool) (isAbs bool, vol string, dirParts []string, err error) {
+	isAbs, vol, rest, err := validateRawPathSemantics(raw, isWindows)
+	if err != nil {
+		return false, "", nil, err
 	}
 	for _, p := range strings.FieldsFunc(rest, func(r rune) bool {
-		return r == filepath.Separator || r == '/'
+		return r == '/' || (isWindows && r == '\\')
 	}) {
 		if p == "" || p == "." {
 			continue
+		}
+		if p == ".." {
+			return false, "", nil, usageError{msg: "directory path must not contain '..' segments"}
 		}
 		dirParts = append(dirParts, p)
 	}
 	return isAbs, vol, dirParts, nil
 }
 
+func splitRawDir(raw string) (isAbs bool, vol string, dirParts []string, err error) {
+	return splitRawDirForOS(raw, runtime.GOOS == "windows")
+}
+
 func validateSingleLeaf(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 		return fmt.Errorf("invalid filename %q", name)
 	}
 	return nil
