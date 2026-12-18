@@ -2,6 +2,7 @@ package canvasauth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -28,6 +29,10 @@ type SubmitRequest struct {
 // SubmitAssignment creates an assignment submission on Canvas.
 // Submissions are non-idempotent POST writes and are never automatically retried on 401 or timeout.
 func (c *Client) SubmitAssignment(ctx context.Context, courseID, assignmentID int64, req SubmitRequest) (Submission, error) {
+	return c.submitAssignmentWithOrigin(ctx, courseID, assignmentID, req, "")
+}
+
+func (c *Client) submitAssignmentWithOrigin(ctx context.Context, courseID, assignmentID int64, req SubmitRequest, expectedOrigin string) (Submission, error) {
 	if courseID <= 0 || assignmentID <= 0 {
 		return Submission{}, errors.New("canvasauth: courseID and assignmentID must be positive")
 	}
@@ -66,16 +71,35 @@ func (c *Client) SubmitAssignment(ctx context.Context, courseID, assignmentID in
 		form.Set("comment[text_comment]", req.Comment)
 	}
 
-	path := fmt.Sprintf("/api/v1/courses/%d/assignments/%d/submissions", courseID, assignmentID)
-	var sub Submission
-	if err := c.Do(ctx, http.MethodPost, path, nil, form, &sub); err != nil {
+	snap, err := c.acquireSnapshotForOrigin(ctx, expectedOrigin)
+	if err != nil {
 		return Submission{}, err
+	}
+	path := fmt.Sprintf("/api/v1/courses/%d/assignments/%d/submissions", courseID, assignmentID)
+	fullURL, cleanPath, err := buildAPIURL(snap.BaseURL, path, nil)
+	if err != nil {
+		return Submission{}, err
+	}
+
+	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, snap, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()), false, false)
+	if err != nil {
+		return Submission{}, err
+	}
+	raw, _, readErr := c.readBoundedJSON(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return Submission{}, readErr
+	}
+	var sub Submission
+	if err := json.Unmarshal(raw, &sub); err != nil {
+		return Submission{}, errors.New("canvasauth: failed to decode submission response")
 	}
 	return sub, nil
 }
 
 // UploadAndSubmitFiles uploads each file to the assignment's submission upload endpoint
-// and then submits all resulting file IDs in one online_upload submission.
+// and then submits all resulting file IDs in one online_upload submission, pinning the
+// entire multi-step operation to the exact same Canvas origin.
 // Any files already uploaded before a failure are returned alongside the error so callers
 // can reuse their IDs without re-uploading.
 func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentID int64, files []UploadRequest, comment string) (Submission, []File, error) {
@@ -86,12 +110,17 @@ func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentI
 	if err != nil {
 		return Submission{}, nil, err
 	}
+	initialSnap, err := c.acquireSnapshot(ctx)
+	if err != nil {
+		return Submission{}, nil, err
+	}
+	pinnedOrigin := initialSnap.BaseURL
 
 	uploaded := make([]File, 0, len(files))
 	ids := make([]int64, 0, len(files))
 	for _, fReq := range files {
 		fReq.InitPath = initPath
-		f, err := c.Upload(ctx, fReq)
+		f, err := c.uploadWithOrigin(ctx, fReq, pinnedOrigin)
 		if err != nil {
 			return Submission{}, uploaded, err
 		}
@@ -99,11 +128,11 @@ func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentI
 		ids = append(ids, f.ID)
 	}
 
-	sub, err := c.SubmitAssignment(ctx, courseID, assignmentID, SubmitRequest{
+	sub, err := c.submitAssignmentWithOrigin(ctx, courseID, assignmentID, SubmitRequest{
 		SubmissionType: SubmissionOnlineUpload,
 		FileIDs:        ids,
 		Comment:        comment,
-	})
+	}, pinnedOrigin)
 	if err != nil {
 		return Submission{}, uploaded, err
 	}

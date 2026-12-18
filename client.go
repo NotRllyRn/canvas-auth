@@ -23,30 +23,34 @@ const (
 
 // ClientConfig configures NewClient.
 type ClientConfig struct {
-	TokenSource       SnapshotTokenSource
-	BaseURL           string // optional pinned origin; when set, session origin must match
-	HTTPClient        *http.Client
-	UserAgent         string
-	PerPage           int
-	MaxPages          int
-	MaxResponseBytes  int64
-	MaxTotalBytes     int64
-	MaxPaginateItems  int
-	AllowInsecureHTTP bool // test-only opt-in; production callers should leave false
+	TokenSource         SnapshotTokenSource
+	BaseURL             string       // optional pinned origin; when set, session origin must match
+	HTTPClient          *http.Client // used only for Canvas origin requests
+	StorageHTTPClient   *http.Client // optional separate credential-free client for external storage (S3/CDN)
+	UserAgent           string
+	PerPage             int
+	MaxPages            int
+	MaxResponseBytes    int64
+	MaxTotalBytes       int64
+	MaxPaginateItems    int
+	AllowInsecureHTTP   bool // test-only opt-in; production callers should leave false
+	AllowPrivateStorage bool // test-only opt-in for loopback/private storage servers; leave false in production
 }
 
 // Client is an origin-bound Canvas LMS HTTP API client supporting REST, pagination, and GraphQL.
 type Client struct {
-	tokens           SnapshotTokenSource
-	pinnedBaseURL    string
-	httpClient       *http.Client
-	userAgent        string
-	perPage          int
-	maxPages         int
-	maxResponseBytes int64
-	maxTotalBytes    int64
-	maxPaginateItems int
-	allowInsecure    bool
+	tokens              SnapshotTokenSource
+	pinnedBaseURL       string
+	httpClient          *http.Client
+	storageClient       *http.Client
+	userAgent           string
+	perPage             int
+	maxPages            int
+	maxResponseBytes    int64
+	maxTotalBytes       int64
+	maxPaginateItems    int
+	allowInsecure       bool
+	allowPrivateStorage bool
 }
 
 // NewClient creates a new Canvas API Client backed by cfg.TokenSource.
@@ -100,16 +104,18 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 
 	return &Client{
-		tokens:           cfg.TokenSource,
-		pinnedBaseURL:    pinned,
-		httpClient:       hc,
-		userAgent:        ua,
-		perPage:          perPage,
-		maxPages:         maxPages,
-		maxResponseBytes: maxResp,
-		maxTotalBytes:    maxTotal,
-		maxPaginateItems: maxItems,
-		allowInsecure:    cfg.AllowInsecureHTTP,
+		tokens:              cfg.TokenSource,
+		pinnedBaseURL:       pinned,
+		httpClient:          hc,
+		storageClient:       buildStorageHTTPClient(cfg.StorageHTTPClient, cfg.AllowPrivateStorage),
+		userAgent:           ua,
+		perPage:             perPage,
+		maxPages:            maxPages,
+		maxResponseBytes:    maxResp,
+		maxTotalBytes:       maxTotal,
+		maxPaginateItems:    maxItems,
+		allowInsecure:       cfg.AllowInsecureHTTP,
+		allowPrivateStorage: cfg.AllowPrivateStorage,
 	}, nil
 }
 

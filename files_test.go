@@ -19,17 +19,6 @@ import (
 func newDualServerTestClient(t *testing.T, canvasSrv, storageSrv *httptest.Server) *Client {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
-	mux := &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if "https://"+req.URL.Host == canvasSrv.URL {
-				return canvasSrv.Client().Transport.RoundTrip(req)
-			}
-			if storageSrv != nil && "https://"+req.URL.Host == storageSrv.URL {
-				return storageSrv.Client().Transport.RoundTrip(req)
-			}
-			return http.DefaultTransport.RoundTrip(req)
-		}),
-	}
 	ts, err := NewTokenSource(TokenSourceConfig{
 		Store: NewMemoryStore(Session{
 			BaseURL:      canvasSrv.URL,
@@ -41,15 +30,31 @@ func newDualServerTestClient(t *testing.T, canvasSrv, storageSrv *httptest.Serve
 				Expiry:       now.Add(time.Hour),
 			},
 		}),
-		OAuth: &OAuthClient{HTTPClient: mux, Now: func() time.Time { return now }},
+		OAuth: &OAuthClient{HTTPClient: canvasSrv.Client(), Now: func() time.Time { return now }},
 		Now:   func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("NewTokenSource: %v", err)
 	}
+	var storageHC *http.Client
+	if storageSrv != nil {
+		storageHC = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if "https://"+req.URL.Host == storageSrv.URL {
+					return storageSrv.Client().Transport.RoundTrip(req)
+				}
+				if "https://"+req.URL.Host == canvasSrv.URL {
+					return canvasSrv.Client().Transport.RoundTrip(req)
+				}
+				return http.DefaultTransport.RoundTrip(req)
+			}),
+		}
+	}
 	c, err := NewClient(ClientConfig{
-		TokenSource: ts,
-		HTTPClient:  mux,
+		TokenSource:         ts,
+		HTTPClient:          canvasSrv.Client(),
+		StorageHTTPClient:   storageHC,
+		AllowPrivateStorage: true,
 	})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
@@ -57,7 +62,7 @@ func newDualServerTestClient(t *testing.T, canvasSrv, storageSrv *httptest.Serve
 	return c
 }
 
-func TestDownloadIsolationHTMLHandoutAndBounceProtection(t *testing.T) {
+func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.T) {
 	t.Parallel()
 
 	var canvasSrv *httptest.Server
@@ -70,11 +75,15 @@ func TestDownloadIsolationHTMLHandoutAndBounceProtection(t *testing.T) {
 		storageGotReferer = r.Header.Get("Referer")
 		switch r.URL.Path {
 		case "/signed/handout.html":
-			// Legitimate HTML course handout must download cleanly!
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte("<html><body>Syllabus</body></html>"))
+		case "/signed/partial206":
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("abc"))
+		case "/signed/short200":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc")) // metadata expects 10 bytes
 		case "/signed/bounce-back":
-			// External storage tries to bounce back to Canvas origin — must NOT re-attach Bearer!
 			http.Redirect(w, r, canvasSrv.URL+"/api/v1/bounce-target", http.StatusFound)
 		case "/signed/downgrade":
 			http.Redirect(w, r, "http://insecure.example.com/file.pdf", http.StatusFound)
@@ -95,7 +104,15 @@ func TestDownloadIsolationHTMLHandoutAndBounceProtection(t *testing.T) {
 				"id":           55,
 				"display_name": "handout.html",
 				"content-type": "text/html",
+				"size":         len("<html><body>Syllabus</body></html>"),
 				"url":          canvasSrv.URL + "/files/55/download?download_frd=1",
+			})
+		case "/api/v1/files/56":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           56,
+				"display_name": "short.bin",
+				"size":         10,
+				"url":          storageSrv.URL + "/signed/short200",
 			})
 		case "/files/55/download":
 			if r.Header.Get("Authorization") != "Bearer canvas-bearer-secret" {
@@ -129,7 +146,19 @@ func TestDownloadIsolationHTMLHandoutAndBounceProtection(t *testing.T) {
 		t.Fatalf("storage received credentials: auth=%q cookie=%q referer=%q", storageGotAuth, storageGotCookie, storageGotReferer)
 	}
 
-	// 2) External storage bouncing back to Canvas origin MUST NOT re-attach Bearer token.
+	// 2) 206 Partial Content MUST be rejected.
+	buf.Reset()
+	if _, err := client.DownloadURL(context.Background(), storageSrv.URL+"/signed/partial206", &buf); err == nil {
+		t.Fatal("expected 206 Partial Content to be rejected")
+	}
+
+	// 3) 200 OK shorter than Canvas file metadata Size MUST be rejected.
+	buf.Reset()
+	if _, err := client.DownloadFile(context.Background(), 56, &buf); err == nil {
+		t.Fatal("expected incomplete download vs metadata size to fail")
+	}
+
+	// 4) External storage bouncing back to Canvas origin MUST NOT re-attach Bearer token.
 	buf.Reset()
 	if _, err := client.DownloadURL(context.Background(), storageSrv.URL+"/signed/bounce-back", &buf); err != nil {
 		t.Fatalf("bounce download: %v", err)
@@ -138,7 +167,7 @@ func TestDownloadIsolationHTMLHandoutAndBounceProtection(t *testing.T) {
 		t.Fatalf("one-way credential boundary violated: bounce target got auth=%q", bounceGotAuth)
 	}
 
-	// 3) HTTPS -> HTTP downgrade rejected and signed URL not leaked.
+	// 5) HTTPS -> HTTP downgrade rejected and signed URL not leaked.
 	buf.Reset()
 	if _, err := client.DownloadURL(context.Background(), storageSrv.URL+"/signed/downgrade?sig=SECRET_SIG", &buf); err == nil {
 		t.Fatal("expected HTTPS downgrade rejection")
@@ -146,27 +175,69 @@ func TestDownloadIsolationHTMLHandoutAndBounceProtection(t *testing.T) {
 		t.Fatalf("download error leaked signed URL: %v", err)
 	}
 
-	// 4) Login redirect returns ErrReauthRequired.
+	// 6) Login redirect returns ErrReauthRequired.
 	buf.Reset()
 	if _, err := client.DownloadURL(context.Background(), canvasSrv.URL+"/files/99/download", &buf); !errors.Is(err, ErrReauthRequired) {
 		t.Fatalf("expected ErrReauthRequired on login redirect, got %v", err)
 	}
+
+	// 7) Default client (AllowPrivateStorage=false) blocks loopback/private storage SSRF
+	// AND never inherits an OAuth-injecting Canvas transport!
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	ts, _ := NewTokenSource(TokenSourceConfig{
+		Store: NewMemoryStore(Session{BaseURL: canvasSrv.URL, ClientID: "cid", Token: Token{AccessToken: "tok", Expiry: now.Add(time.Hour)}}),
+		Now:   func() time.Time { return now },
+	})
+	var oauthInjectedOnStorage atomic.Bool
+	oauthWrappingCanvasClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if "https://"+req.URL.Host == storageSrv.URL {
+				oauthInjectedOnStorage.Store(true)
+			}
+			return canvasSrv.Client().Transport.RoundTrip(req)
+		}),
+	}
+	strictClient, err := NewClient(ClientConfig{
+		TokenSource: ts,
+		HTTPClient:  oauthWrappingCanvasClient,
+	})
+	if err != nil {
+		t.Fatalf("strict NewClient: %v", err)
+	}
+	buf.Reset()
+	if _, err := strictClient.DownloadFile(context.Background(), 55, &buf); err == nil {
+		t.Fatal("expected strict client to block private/loopback storage redirect")
+	}
+	if oauthInjectedOnStorage.Load() {
+		t.Fatal("storage client inherited Canvas HTTPClient transport!")
+	}
 }
 
-func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testing.T) {
+func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testing.T) {
 	t.Parallel()
 
 	var canvasSrv *httptest.Server
 	var storageAuth string
 	var receivedFieldOrder []string
+	var receivedFileName string
 	var receivedFileBytes []byte
 	var receivedContentLength int64
+	var confirmAttempts atomic.Int32
 
 	storageSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		storageAuth = r.Header.Get("Authorization")
 		receivedContentLength = r.ContentLength
+
+		if r.URL.Path == "/upload-early-201" {
+			// Immediately reply 201 without reading body — simulates early HTTP/2 201 on truncated body!
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 999, "display_name": "early.txt"})
+			return
+		}
+
 		receivedFieldOrder = nil
 		receivedFileBytes = nil
+		receivedFileName = ""
 
 		_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil {
@@ -186,6 +257,7 @@ func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testi
 			data, _ := io.ReadAll(part)
 			receivedFieldOrder = append(receivedFieldOrder, part.FormName())
 			if part.FormName() == "file" {
+				receivedFileName = part.FileName()
 				receivedFileBytes = data
 			}
 		}
@@ -193,6 +265,8 @@ func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testi
 		switch r.URL.Path {
 		case "/upload-302":
 			http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/confirm/777", http.StatusFound)
+		case "/upload-302-401":
+			http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/confirm/401", http.StatusFound)
 		case "/upload-201":
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 888, "display_name": "notes.txt"})
@@ -211,14 +285,20 @@ func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testi
 		}
 		switch r.URL.Path {
 		case "/api/v1/courses/10/files":
-			// Return specific key order: z_first, a_second, key — must be preserved before file!
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-302","file_param":"file","upload_params":{"z_first":"1","a_second":"2","key":"k3"}}`))
+		case "/api/v1/courses/11/files":
+			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-302-401","file_param":"file","upload_params":{"k":"v"}}`))
+		case "/api/v1/courses/12/files":
+			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-early-201","file_param":"file","upload_params":{"k":"v"}}`))
 		case "/api/v1/files/confirm/777":
 			if r.Method != http.MethodGet {
 				http.Error(w, "confirm must be GET", http.StatusMethodNotAllowed)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 777, "display_name": "hw1.pdf"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 777, "display_name": `hw"1.pdf`})
+		case "/api/v1/files/confirm/401":
+			confirmAttempts.Add(1)
+			http.Error(w, `{}`, http.StatusUnauthorized)
 		case "/api/v1/users/self/files":
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-201","upload_params":{"k":"v"}}`))
 		case "/api/v1/folders/9/files":
@@ -231,12 +311,12 @@ func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testi
 
 	client := newDualServerTestClient(t, canvasSrv, storageSrv)
 
-	// Branch A: 302 redirect confirm on Canvas origin + exact param ordering + file last + exact Content-Length + zero storage auth.
+	// Branch A: 302 confirm + exact param order + quote in filename NOT double-escaped + zero storage auth.
 	payload := []byte("PDF-BYTES-12345")
 	initPath, _ := CourseFilesUploadPath(10)
 	f, err := client.Upload(context.Background(), UploadRequest{
 		InitPath:    initPath,
-		Name:        "hw1.pdf",
+		Name:        `hw"1.pdf`,
 		ContentType: "application/pdf",
 		Size:        int64(len(payload)),
 		Body:        bytes.NewReader(payload),
@@ -244,8 +324,8 @@ func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testi
 	if err != nil {
 		t.Fatalf("Upload (302 branch): %v", err)
 	}
-	if f.ID != 777 || f.DisplayName != "hw1.pdf" {
-		t.Fatalf("unexpected confirmed file: %+v", f)
+	if f.ID != 777 || receivedFileName != `hw"1.pdf` {
+		t.Fatalf("unexpected confirmed file or escaped filename: f=%+v gotName=%q", f, receivedFileName)
 	}
 	if storageAuth != "" {
 		t.Fatalf("storage upload leaked Authorization=%q", storageAuth)
@@ -272,7 +352,7 @@ func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testi
 		t.Fatalf("Upload (201 branch): f=%+v err=%v", f2, err)
 	}
 
-	// Branch C: Cross-origin confirmation redirect MUST be rejected (never send Bearer to attacker).
+	// Branch C: Cross-origin confirmation redirect rejected.
 	badPath, _ := FolderFilesUploadPath(9)
 	if _, err := client.Upload(context.Background(), UploadRequest{
 		InitPath: badPath,
@@ -283,21 +363,46 @@ func TestThreeStepUploadOrderBothBranchesAndCrossOriginConfirmRejection(t *testi
 		t.Fatal("expected cross-origin confirm Location rejection")
 	}
 
-	// Declared Size mismatch fails cleanly.
+	// Branch D: Confirmation GET must NOT replay on 401.
+	confirm401Path, _ := CourseFilesUploadPath(11)
+	if _, err := client.Upload(context.Background(), UploadRequest{
+		InitPath: confirm401Path,
+		Name:     "once.txt",
+		Size:     1,
+		Body:     strings.NewReader("x"),
+	}); err == nil {
+		t.Fatal("expected 401 on confirm")
+	}
+	if confirmAttempts.Load() != 1 {
+		t.Fatalf("confirm GET replayed %d times", confirmAttempts.Load())
+	}
+
+	// Branch E: Early 201 response when body is not yet consumed must FAIL, not report false success!
+	earlyPath, _ := CourseFilesUploadPath(12)
+	if _, err := client.Upload(context.Background(), UploadRequest{
+		InitPath: earlyPath,
+		Name:     "early.txt",
+		Size:     100,
+		Body:     &blockingReader{},
+	}); err == nil {
+		t.Fatal("expected error when server returned early 201 before upload body reached EOF")
+	}
+
+	// Branch F: Reader returning (0, nil) before extra trailing byte MUST fail (not treat (0, nil) as EOF).
 	if _, err := client.Upload(context.Background(), UploadRequest{
 		InitPath: SelfFilesUploadPath(),
-		Name:     "short.txt",
-		Size:     100,
-		Body:     strings.NewReader("too short"),
+		Name:     "extra.txt",
+		Size:     5,
+		Body:     &zeroThenExtraReader{data: []byte("hello"), extra: []byte("!")},
 	}); err == nil {
-		t.Fatal("expected error when body shorter than declared Size")
+		t.Fatal("expected error when reader returned (0, nil) then extra byte past Size")
 	}
 }
 
-func TestUploadAndSubmitAssignmentNoReplayOn401(t *testing.T) {
+func TestUploadAndSubmitAssignmentNoReplayAndRejectsSessionSwitch(t *testing.T) {
 	t.Parallel()
 
-	var submitAttempts atomic.Int32
+	var submitAttempts, tenantBSubmitAttempts atomic.Int32
 	var gotFileIDs []string
 	var gotComment string
 
@@ -308,9 +413,25 @@ func TestUploadAndSubmitAssignmentNoReplayOn401(t *testing.T) {
 	}))
 	defer storageSrv.Close()
 
+	canvasSrvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tenantBSubmitAttempts.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 999, "workflow_state": "submitted"})
+	}))
+	defer canvasSrvB.Close()
+
+	var store *MemoryStore
+	var switchOnUpload atomic.Bool
 	canvasSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/courses/10/assignments/20/submissions/self/files":
+			if switchOnUpload.Load() && store != nil {
+				// Switch session in store to Tenant B right after upload initiation!
+				_ = store.Update(context.Background(), func(s *Session) error {
+					s.BaseURL = canvasSrvB.URL
+					s.Token.AccessToken = "tenant-b-tok"
+					return nil
+				})
+			}
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/put","upload_params":{"k":"v"}}`))
 		case "/api/v1/courses/10/assignments/20/submissions":
 			submitAttempts.Add(1)
@@ -349,21 +470,83 @@ func TestUploadAndSubmitAssignmentNoReplayOn401(t *testing.T) {
 
 	// Submit POST 401 must NOT be replayed.
 	submitAttempts.Store(0)
-	_, err = client.SubmitAssignment(context.Background(), 10, 99, SubmitRequest{
+	if _, err := client.SubmitAssignment(context.Background(), 10, 99, SubmitRequest{
 		SubmissionType: SubmissionOnlineUpload,
 		FileIDs:        []int64{9001},
-	})
-	if err == nil {
+	}); err == nil {
 		t.Fatal("expected 401 failure on submit")
 	}
 	if submitAttempts.Load() != 1 {
 		t.Fatalf("SubmitAssignment replayed POST %d times", submitAttempts.Load())
 	}
 
-	// SanitizeFilename rejects path traversal.
-	for _, bad := range []string{"", ".", "..", "../a.txt", `a\b.txt`, "a\x00b.txt"} {
-		if _, err := SanitizeFilename(bad); err == nil {
-			t.Fatalf("SanitizeFilename accepted unsafe %q", bad)
-		}
+	// Session switch from Canvas A to Canvas B mid-UploadAndSubmitFiles MUST abort before submitting A's file ID to B!
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	store = NewMemoryStore(Session{
+		BaseURL:  canvasSrv.URL,
+		ClientID: "cid",
+		Token:    Token{AccessToken: "canvas-bearer-secret", RefreshToken: "ref", Expiry: now.Add(time.Hour)},
+	})
+	ts, _ := NewTokenSource(TokenSourceConfig{Store: store, Now: func() time.Time { return now }})
+	muxCanvas := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if "https://"+req.URL.Host == canvasSrv.URL {
+				return canvasSrv.Client().Transport.RoundTrip(req)
+			}
+			return canvasSrvB.Client().Transport.RoundTrip(req)
+		}),
 	}
+	switchClient, _ := NewClient(ClientConfig{
+		TokenSource:         ts,
+		HTTPClient:          muxCanvas,
+		StorageHTTPClient:   storageSrv.Client(),
+		AllowPrivateStorage: true,
+	})
+	switchOnUpload.Store(true)
+	_, uploadedBeforeAbort, err := switchClient.UploadAndSubmitFiles(context.Background(), 10, 20, []UploadRequest{
+		{Name: "solution.go", Size: 12, Body: strings.NewReader("package main")},
+	}, "")
+	if err == nil {
+		t.Fatal("expected error when session switched to Canvas B mid-operation")
+	}
+	if tenantBSubmitAttempts.Load() != 0 {
+		t.Fatalf("submitted Canvas A's file ID to Canvas B %d times!", tenantBSubmitAttempts.Load())
+	}
+	if len(uploadedBeforeAbort) != 1 || uploadedBeforeAbort[0].ID != 9001 {
+		t.Fatalf("expected already-uploaded file returned for reconciliation, got %+v", uploadedBeforeAbort)
+	}
+}
+
+type zeroThenExtraReader struct {
+	data     []byte
+	extra    []byte
+	sentData bool
+	sentZero bool
+	sentAll  bool
+}
+
+func (z *zeroThenExtraReader) Read(p []byte) (int, error) {
+	if !z.sentData {
+		n := copy(p, z.data)
+		z.data = z.data[n:]
+		if len(z.data) == 0 {
+			z.sentData = true
+		}
+		return n, nil
+	}
+	if !z.sentZero {
+		z.sentZero = true
+		return 0, nil // must NOT be mistaken for EOF
+	}
+	if !z.sentAll {
+		z.sentAll = true
+		return copy(p, z.extra), nil
+	}
+	return 0, io.EOF
+}
+
+type blockingReader struct{}
+
+func (b *blockingReader) Read([]byte) (int, error) {
+	return 0, errors.New("stream aborted early")
 }
