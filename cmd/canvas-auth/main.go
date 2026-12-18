@@ -32,11 +32,11 @@ type usageError struct {
 func (e usageError) Error() string { return e.msg }
 
 type app struct {
-	stdin       io.Reader
-	stdout      io.Writer
-	stderr      io.Writer
-	stdoutIsTTY bool
-	getenv      func(string) string
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	stdoutIsPipe bool
+	getenv       func(string) string
 
 	// Overridable in tests to point at local TLS httptest servers.
 	newOAuth       func() *canvasauth.OAuthClient
@@ -44,18 +44,25 @@ type app struct {
 	defaultStoreFn func() (string, error)
 }
 
-func newDefaultApp() *app {
-	isTTY := false
-	if fi, err := os.Stdout.Stat(); err == nil {
-		isTTY = (fi.Mode() & os.ModeCharDevice) != 0
+func isPipeFile(f *os.File) bool {
+	if f == nil {
+		return false
 	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeNamedPipe) != 0
+}
+
+func newDefaultApp() *app {
 	return &app{
-		stdin:       os.Stdin,
-		stdout:      os.Stdout,
-		stderr:      os.Stderr,
-		stdoutIsTTY: isTTY,
-		getenv:      os.Getenv,
-		newOAuth:    func() *canvasauth.OAuthClient { return &canvasauth.OAuthClient{} },
+		stdin:        os.Stdin,
+		stdout:       os.Stdout,
+		stderr:       os.Stderr,
+		stdoutIsPipe: isPipeFile(os.Stdout),
+		getenv:       os.Getenv,
+		newOAuth:     func() *canvasauth.OAuthClient { return &canvasauth.OAuthClient{} },
 		newClient: func(ts canvasauth.SnapshotTokenSource, baseURL string) (*canvasauth.Client, error) {
 			return canvasauth.NewClient(canvasauth.ClientConfig{
 				TokenSource: ts,
@@ -97,6 +104,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return exitUsage
 	}
 
+	g.storePath = strings.TrimSpace(g.storePath)
 	if strings.TrimSpace(g.baseURL) != "" {
 		norm, err := normalizeHTTPSOrigin(g.baseURL)
 		if err != nil {
@@ -375,23 +383,23 @@ func (a *app) openFileStoreForLogin(g globalOpts) (*canvasauth.FileStore, string
 	return canvasauth.NewFileStore(p), p, nil
 }
 
-func (a *app) openClient(g globalOpts) (*canvasauth.Client, *canvasauth.RefreshingTokenSource, canvasauth.Store, string, error) {
-	store, source, _, err := a.openStore(g)
+func (a *app) openClient(g globalOpts) (*canvasauth.Client, *canvasauth.RefreshingTokenSource, canvasauth.Store, string, string, error) {
+	store, source, filePath, err := a.openStore(g)
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, "", "", err
 	}
 	ts, err := canvasauth.NewTokenSource(canvasauth.TokenSourceConfig{
 		Store: store,
 		OAuth: a.newOAuth(),
 	})
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, "", "", err
 	}
 	client, err := a.newClient(ts, g.baseURL)
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, "", "", err
 	}
-	return client, ts, store, source, nil
+	return client, ts, store, source, filePath, nil
 }
 
 func (a *app) writeJSON(v any) error {

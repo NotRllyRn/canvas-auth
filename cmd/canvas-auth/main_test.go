@@ -30,6 +30,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	var failSubmit atomic.Bool
 	var tokenExchanges atomic.Int32
 	var badPaginatedJSON atomic.Bool
+	var file55MetaCalls atomic.Int32
 	var lastGraphQLBody atomic.Value
 	var canvasSrv *httptest.Server
 
@@ -85,6 +86,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"data":{"viewer":{"name":"Ada"}}}`))
 		case "/api/v1/files/55":
+			file55MetaCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":           55,
 				"display_name": "lecture.pdf",
@@ -95,6 +97,13 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":           56,
 				"display_name": "../escape.pdf",
+				"size":         len("PDF-CONTENT-OK"),
+				"url":          storageSrv.URL + "/signed/lecture.pdf",
+			})
+		case "/api/v1/files/57":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           57,
+				"display_name": "creds.json",
 				"size":         len("PDF-CONTENT-OK"),
 				"url":          storageSrv.URL + "/signed/lecture.pdf",
 			})
@@ -142,14 +151,14 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	storePath := filepath.Join(tmpDir, "creds.json")
 	env := map[string]string{}
 
-	makeApp := func(stdin io.Reader, tty bool) (*app, *bytes.Buffer, *bytes.Buffer) {
+	makeApp := func(stdin io.Reader, isPipe bool) (*app, *bytes.Buffer, *bytes.Buffer) {
 		var out, errBuf bytes.Buffer
 		return &app{
-			stdin:       stdin,
-			stdout:      &out,
-			stderr:      &errBuf,
-			stdoutIsTTY: tty,
-			getenv:      func(k string) string { return env[k] },
+			stdin:        stdin,
+			stdout:       &out,
+			stderr:       &errBuf,
+			stdoutIsPipe: isPipe,
+			getenv:       func(k string) string { return env[k] },
 			newOAuth: func() *canvasauth.OAuthClient {
 				return &canvasauth.OAuthClient{
 					HTTPClient: muxClient,
@@ -241,20 +250,35 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 		}
 	}
 
-	// 6) TTY guard refuses bundle & token on interactive terminal.
-	a, _, _ = makeApp(strings.NewReader(""), true)
+	// 6) Non-pipe stdout guard refuses bundle & token on TTY or log file without --unsafe-stdout.
+	a, _, _ = makeApp(strings.NewReader(""), false)
 	if code := a.run(context.Background(), []string{"bundle"}); code != exitUsage {
-		t.Fatalf("bundle TTY exit=%d, want %d", code, exitUsage)
+		t.Fatalf("bundle non-pipe exit=%d, want %d", code, exitUsage)
 	}
-	a, _, _ = makeApp(strings.NewReader(""), true)
+	a, _, _ = makeApp(strings.NewReader(""), false)
 	if code := a.run(context.Background(), []string{"token"}); code != exitUsage {
-		t.Fatalf("token TTY exit=%d, want %d", code, exitUsage)
+		t.Fatalf("token non-pipe exit=%d, want %d", code, exitUsage)
+	}
+	// Piped stdout succeeds for token.
+	a, out, errBuf = makeApp(strings.NewReader(""), true)
+	if code := a.run(context.Background(), []string{"token"}); code != exitOK || strings.TrimSpace(out.String()) != "SECRET_ACCESS_TOK" {
+		t.Fatalf("token piped exit=%d out=%q stderr=%s", code, out.String(), errBuf.String())
 	}
 
-	// 7) P0: bundle --out refuses overwriting credentials store AND refuses overwriting existing file without --force.
+	// 7) P0: bundle --out refuses overwriting credentials store (direct and via symlink/..),
+	// AND refuses overwriting existing file without --force, AND download --dir --force refuses overwriting store.
 	a, _, _ = makeApp(strings.NewReader(""), false)
 	if code := a.run(context.Background(), []string{"bundle", "--out", storePath, "--force"}); code != exitUsage {
 		t.Fatalf("bundle overwriting own store exit=%d, want %d", code, exitUsage)
+	}
+	a, _, _ = makeApp(strings.NewReader(""), false)
+	if code := a.run(context.Background(), []string{"download", "57", "--dir", tmpDir, "--force"}); code != exitUsage {
+		t.Fatalf("download --dir --force overwriting own store exit=%d, want %d", code, exitUsage)
+	}
+	// Verify storePath is still valid JSON after refused overwrite.
+	a, _, errBuf = makeApp(strings.NewReader(""), false)
+	if code := a.run(context.Background(), []string{"--store", "  " + storePath + "  ", "status"}); code != exitOK {
+		t.Fatalf("trimmed --store status after refused overwrite exit=%d stderr=%s", code, errBuf.String())
 	}
 	bundleOut := filepath.Join(tmpDir, "secrets", "ci.bundle")
 	a, _, errBuf = makeApp(strings.NewReader(""), false)
@@ -295,6 +319,10 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 			t.Fatalf("symlink: %v", err)
 		}
 		a, _, _ = makeApp(strings.NewReader(""), false)
+		if code := a.run(context.Background(), []string{"bundle", "--out", filepath.Join(symDir, "..", "creds.json"), "--force"}); code == exitOK {
+			t.Fatalf("bundle via symlink/.. overwriting store unexpectedly succeeded")
+		}
+		a, _, _ = makeApp(strings.NewReader(""), false)
 		if code := a.run(context.Background(), []string{"bundle", "--out", symPath, "--force"}); code != exitRuntime {
 			t.Fatalf("bundle symlink overwrite exit=%d, want %d", code, exitRuntime)
 		}
@@ -321,7 +349,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	beforeExchanges = tokenExchanges.Load()
 	for _, sub := range [][]string{{"token"}, {"whoami"}, {"courses"}} {
 		args := append([]string{"--store", expiredStorePath, "--base-url", "https://wrong.example.edu"}, sub...)
-		a, _, _ = makeApp(strings.NewReader(""), false)
+		a, _, _ = makeApp(strings.NewReader(""), true)
 		if code := a.run(context.Background(), args); code != exitRuntime {
 			t.Fatalf("expired mismatched --base-url %v exit=%d, want %d", sub, code, exitRuntime)
 		}
@@ -350,7 +378,7 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	}
 
 	// 11) Export bundle when piped -> feed into CI env CANVAS_AUTH_BUNDLE.
-	a, out, errBuf = makeApp(strings.NewReader(""), false)
+	a, out, errBuf = makeApp(strings.NewReader(""), true)
 	if code := a.run(context.Background(), []string{"bundle"}); code != exitOK {
 		t.Fatalf("bundle piped exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -392,7 +420,11 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	}
 	badPaginatedJSON.Store(false)
 
-	// 15) GraphQL --vars preserves large 64-bit integers without float64 rounding; @- works; errors exit 1.
+	// 15) GraphQL --vars preserves large 64-bit integers without float64 rounding, rejects null, @- works, errors exit 1.
+	a, _, _ = makeApp(strings.NewReader(""), false)
+	if code := a.run(context.Background(), []string{"graphql", "--query", "query { x }", "--vars", "null"}); code != exitUsage {
+		t.Fatalf("graphql --vars null exit=%d, want %d", code, exitUsage)
+	}
 	a, out, errBuf = makeApp(strings.NewReader("query($id: ID!) { viewer { name } }"), false)
 	if code := a.run(context.Background(), []string{"graphql", "--query", "@-", "--vars", `{"id":9007199254740993}`}); code != exitOK {
 		t.Fatalf("graphql @- with big int exit=%d stderr=%s", code, errBuf.String())
@@ -418,6 +450,16 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	gotBytes, err := os.ReadFile(dlOut)
 	if err != nil || string(gotBytes) != "PDF-CONTENT-OK" {
 		t.Fatalf("downloaded file = %q (err=%v)", string(gotBytes), err)
+	}
+	// download --dir into a fresh dir does a single metadata call (single pinned session).
+	dlDir2 := filepath.Join(tmpDir, "downloads-single-meta")
+	metaBefore := file55MetaCalls.Load()
+	a, _, errBuf = makeApp(strings.NewReader(""), false)
+	if code := a.run(context.Background(), []string{"download", "55", "--dir", dlDir2}); code != exitOK {
+		t.Fatalf("download --dir fresh exit=%d stderr=%s", code, errBuf.String())
+	}
+	if got := file55MetaCalls.Load() - metaBefore; got != 1 {
+		t.Fatalf("download --dir made %d GetFile calls, want 1", got)
 	}
 	// download --dir into existing file without --force must refuse to overwrite!
 	a, _, _ = makeApp(strings.NewReader(""), false)
@@ -517,11 +559,11 @@ func TestCLIEndToEndLoginBundleAPIGraphQLDownloadUploadSubmit(t *testing.T) {
 	var stdoutBuf bytes.Buffer
 	interStore := filepath.Join(tmpDir, "interactive-creds.json")
 	interApp := &app{
-		stdin:       pr,
-		stdout:      &stdoutBuf,
-		stderr:      &stderrBuf,
-		stdoutIsTTY: false,
-		getenv:      func(string) string { return "" },
+		stdin:        pr,
+		stdout:       &stdoutBuf,
+		stderr:       &stderrBuf,
+		stdoutIsPipe: false,
+		getenv:       func(string) string { return "" },
 		newOAuth: func() *canvasauth.OAuthClient {
 			return &canvasauth.OAuthClient{
 				HTTPClient: muxClient,

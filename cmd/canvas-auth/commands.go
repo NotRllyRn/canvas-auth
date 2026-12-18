@@ -201,7 +201,7 @@ func (a *app) cmdStatus(ctx context.Context, g globalOpts, args []string) error 
 		return usageError{msg: "status takes no positional arguments"}
 	}
 
-	client, _, store, source, err := a.openClient(g)
+	client, _, store, source, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -257,15 +257,16 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	if outPath == "" && force {
 		return usageError{msg: "--force requires --out"}
 	}
-	if outPath == "" && a.stdoutIsTTY && !unsafeStdout {
-		return usageError{msg: "refusing to print secret bundle to a terminal; pipe stdout, use --out PATH, or pass --unsafe-stdout"}
+	if outPath == "" && !a.stdoutIsPipe && !unsafeStdout {
+		return usageError{msg: "refusing to write secret bundle to non-pipe stdout (terminal or file); pipe stdout, use --out PATH, or pass --unsafe-stdout"}
 	}
 
 	store, source, storeFilePath, err := a.openStore(g)
 	if err != nil {
 		return err
 	}
-	if outPath != "" && source == "file" && isSamePathOrFile(outPath, storeFilePath) {
+	protected := protectedStorePaths(source, storeFilePath)
+	if outPath != "" && isProtectedByPath(outPath, protected) {
 		return usageError{msg: "refusing to overwrite active credentials store file with bundle export"}
 	}
 	sess, err := store.Load(ctx)
@@ -278,7 +279,11 @@ func (a *app) cmdBundle(ctx context.Context, g globalOpts, args []string) error 
 	}
 
 	if outPath != "" {
-		return writeFileAtomic(outPath, true, force, func(w io.Writer) error {
+		return writeFileAtomic(outPath, writeFileOpts{
+			private:        true,
+			force:          force,
+			protectedPaths: protected,
+		}, func(w io.Writer) error {
 			_, err := io.WriteString(w, encoded+"\n")
 			return err
 		})
@@ -300,11 +305,11 @@ func (a *app) cmdToken(ctx context.Context, g globalOpts, args []string) error {
 	if len(pos) > 0 {
 		return usageError{msg: "token takes no positional arguments"}
 	}
-	if a.stdoutIsTTY && !unsafeStdout {
-		return usageError{msg: "refusing to print bearer token to a terminal; pipe stdout or pass --unsafe-stdout"}
+	if !a.stdoutIsPipe && !unsafeStdout {
+		return usageError{msg: "refusing to write bearer token to non-pipe stdout (terminal or file); pipe stdout or pass --unsafe-stdout"}
 	}
 
-	_, ts, store, _, err := a.openClient(g)
+	_, ts, store, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -338,7 +343,7 @@ func (a *app) cmdWhoAmI(ctx context.Context, g globalOpts, args []string) error 
 	if len(pos) > 0 {
 		return usageError{msg: "whoami takes no positional arguments"}
 	}
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -398,7 +403,7 @@ func (a *app) cmdAPI(ctx context.Context, g globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -504,13 +509,16 @@ func (a *app) cmdGraphQL(ctx context.Context, g globalOpts, args []string) error
 		if err := dec.Decode(&vars); err != nil {
 			return usageError{msg: "--vars must be a valid JSON object"}
 		}
+		if vars == nil {
+			return usageError{msg: "--vars must be a JSON object, not null"}
+		}
 		var trailing any
 		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 			return usageError{msg: "--vars must contain a single JSON object"}
 		}
 	}
 
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -544,7 +552,7 @@ func (a *app) cmdCourses(ctx context.Context, g globalOpts, args []string) error
 	if len(pos) > 0 {
 		return usageError{msg: "courses takes no positional arguments"}
 	}
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -582,7 +590,7 @@ func (a *app) cmdAssignments(ctx context.Context, g globalOpts, args []string) e
 	if courseID <= 0 {
 		return usageError{msg: "assignments requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -618,7 +626,7 @@ func (a *app) cmdModules(ctx context.Context, g globalOpts, args []string) error
 	if courseID <= 0 {
 		return usageError{msg: "modules requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -651,7 +659,7 @@ func (a *app) cmdFiles(ctx context.Context, g globalOpts, args []string) error {
 	if courseID <= 0 {
 		return usageError{msg: "files requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -699,38 +707,44 @@ func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) erro
 		return usageError{msg: "download requires exactly one of --out <path> or --dir <dir>"}
 	}
 
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, source, storeFilePath, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
 
-	destPath := outPath
-	if outDir != "" {
-		if err := rejectSymlinksInPath(outDir, true); err != nil {
-			return err
-		}
-		meta, err := client.GetFile(ctx, fileID)
-		if err != nil {
-			return err
-		}
-		name := meta.DisplayName
-		if name == "" {
-			name = meta.Filename
-		}
-		safeName, err := canvasauth.SanitizeFilename(name)
-		if err != nil {
-			return fmt.Errorf("unsafe remote filename: %w", err)
-		}
-		destPath = filepath.Join(outDir, safeName)
+	opts := writeFileOpts{
+		private:        false,
+		force:          force,
+		protectedPaths: protectedStorePaths(source, storeFilePath),
 	}
 
+	var destPath string
 	var dlMeta canvasauth.DownloadMeta
-	if err := writeFileAtomic(destPath, false, force, func(w io.Writer) error {
-		var dlErr error
-		dlMeta, dlErr = client.DownloadFile(ctx, fileID, w)
-		return dlErr
-	}); err != nil {
-		return err
+	if outDir != "" {
+		destPath, err = writeFileInDirDynamic(outDir, opts, func(w io.Writer) (string, error) {
+			var dlErr error
+			dlMeta, dlErr = client.DownloadFile(ctx, fileID, w)
+			if dlErr != nil {
+				return "", dlErr
+			}
+			safeName, nameErr := canvasauth.SanitizeFilename(dlMeta.Filename)
+			if nameErr != nil {
+				return "", fmt.Errorf("unsafe remote filename: %w", nameErr)
+			}
+			return safeName, nil
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		destPath = outPath
+		if err := writeFileAtomic(destPath, opts, func(w io.Writer) error {
+			var dlErr error
+			dlMeta, dlErr = client.DownloadFile(ctx, fileID, w)
+			return dlErr
+		}); err != nil {
+			return err
+		}
 	}
 
 	return a.writeJSON(map[string]any{
@@ -835,7 +849,7 @@ func (a *app) cmdUpload(ctx context.Context, g globalOpts, args []string) error 
 		contentType = detectedCT
 	}
 
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}
@@ -903,7 +917,7 @@ func (a *app) cmdSubmit(ctx context.Context, g globalOpts, args []string) error 
 		return usageError{msg: "cannot combine --file and --file-id in one submit command"}
 	}
 
-	client, _, _, _, err := a.openClient(g)
+	client, _, _, _, _, err := a.openClient(g)
 	if err != nil {
 		return err
 	}

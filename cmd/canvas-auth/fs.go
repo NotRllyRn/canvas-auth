@@ -5,274 +5,144 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
 
-// rejectSymlinksInPath walks every component of path and rejects any existing symlink.
-// On macOS, top-level OS symlinks (/var -> private/var, /tmp -> private/tmp) are permitted
-// while all nested components remain strictly checked.
-func rejectSymlinksInPath(path string, allowMissing bool) error {
-	clean := filepath.Clean(path)
-	if clean == "" || clean == "." {
-		return nil
-	}
-
-	vol := filepath.VolumeName(clean)
-	rest := strings.TrimPrefix(clean, vol)
-	isAbs := filepath.IsAbs(clean)
-
-	var cur string
-	if isAbs {
-		cur = vol + string(filepath.Separator)
-		rest = strings.TrimLeft(rest, string(filepath.Separator))
-	} else {
-		cur = ""
-	}
-	if rest == "" {
-		return nil
-	}
-
-	parts := strings.Split(rest, string(filepath.Separator))
-	for i, part := range parts {
-		if part == "" || part == "." {
-			continue
-		}
-		if cur == "" {
-			cur = part
-		} else if cur == vol+string(filepath.Separator) {
-			cur = cur + part
-		} else {
-			cur = filepath.Join(cur, part)
-		}
-
-		if runtime.GOOS == "darwin" && isAbs && i == 0 && (cur == "/var" || cur == "/tmp") {
-			continue
-		}
-
-		info, err := os.Lstat(cur)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if allowMissing {
-					return nil
-				}
-				return err
-			}
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to traverse symlink %q", cur)
-		}
-	}
-	return nil
+type writeFileOpts struct {
+	private        bool
+	force          bool
+	protectedPaths []string
 }
 
-// mkdirAllNoSymlinks creates missing directories along dir while rejecting any symlink component.
-func mkdirAllNoSymlinks(dir string, perm os.FileMode) error {
-	clean := filepath.Clean(dir)
-	if clean == "" || clean == "." {
+func protectedStorePaths(source, storeFilePath string) []string {
+	if source != "file" || strings.TrimSpace(storeFilePath) == "" {
 		return nil
 	}
-	if err := rejectSymlinksInPath(clean, true); err != nil {
-		return err
-	}
-
-	vol := filepath.VolumeName(clean)
-	rest := strings.TrimPrefix(clean, vol)
-	isAbs := filepath.IsAbs(clean)
-
-	var cur string
-	if isAbs {
-		cur = vol + string(filepath.Separator)
-		rest = strings.TrimLeft(rest, string(filepath.Separator))
-	}
-	if rest == "" {
-		return nil
-	}
-
-	parts := strings.Split(rest, string(filepath.Separator))
-	for i, part := range parts {
-		if part == "" || part == "." {
-			continue
-		}
-		if cur == "" {
-			cur = part
-		} else if cur == vol+string(filepath.Separator) {
-			cur = cur + part
-		} else {
-			cur = filepath.Join(cur, part)
-		}
-
-		if runtime.GOOS == "darwin" && isAbs && i == 0 && (cur == "/var" || cur == "/tmp") {
-			continue
-		}
-
-		info, err := os.Lstat(cur)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing to traverse symlink %q", cur)
-			}
-			if !info.IsDir() {
-				return fmt.Errorf("%q is not a directory", cur)
-			}
-			continue
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if mkErr := os.Mkdir(cur, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return mkErr
-		}
-	}
-	return nil
+	p := strings.TrimSpace(storeFilePath)
+	return []string{p, p + ".lock"}
 }
 
-func openRegularFileNoFollow(path string, requirePrivate bool) (*os.File, os.FileInfo, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, nil, usageError{msg: "file path is empty"}
-	}
-	clean := filepath.Clean(path)
-	if err := rejectSymlinksInPath(clean, false); err != nil {
-		return nil, nil, err
-	}
-	f, err := openRegularNoFollowOS(clean)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, nil, usageError{msg: fmt.Sprintf("%q is not a regular file", path)}
-	}
-	if requirePrivate && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("secret file %q permissions %04o are too permissive (require 0600)", path, info.Mode().Perm())
-	}
-	return f, info, nil
-}
-
-func createTempFileWithMode(dir string, mode os.FileMode) (*os.File, error) {
+func randomTempName() (string, error) {
 	var rnd [8]byte
-	for range 16 {
-		if _, err := rand.Read(rnd[:]); err != nil {
-			return nil, err
-		}
-		name := filepath.Join(dir, ".canvas-auth-out-"+hex.EncodeToString(rnd[:])+".tmp")
-		// Rely on OS umask for non-private files (0o666) instead of Chmod(0o644) so private umasks are preserved.
-		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode)
-		if err == nil {
-			return f, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
 	}
-	return nil, errors.New("failed to allocate unique temporary file")
+	return ".canvas-auth-out-" + hex.EncodeToString(rnd[:]) + ".tmp", nil
 }
 
-func writeFileAtomic(destPath string, private bool, force bool, writeFn func(io.Writer) error) error {
-	if destPath == "" || strings.HasSuffix(destPath, string(filepath.Separator)) {
-		return usageError{msg: "output path must name a file"}
+// splitRawPath splits an uncleaned path into (isAbs, volume, dirParts, leaf) without collapsing
+// "symlink/.." lexically, so symlink components followed by ".." are still traversed and rejected.
+func splitRawPath(raw string) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
+	if raw == "" || strings.HasSuffix(raw, string(filepath.Separator)) || (filepath.Separator != '/' && strings.HasSuffix(raw, "/")) {
+		return false, "", nil, "", usageError{msg: "path must name a file"}
 	}
-	destPath = filepath.Clean(destPath)
-	if destPath == "." || destPath == ".." || destPath == string(filepath.Separator) {
-		return usageError{msg: "output path must name a file"}
+	vol = filepath.VolumeName(raw)
+	rest := strings.TrimPrefix(raw, vol)
+	isAbs = filepath.IsAbs(raw)
+	if isAbs {
+		rest = strings.TrimLeft(rest, string(filepath.Separator)+"/")
 	}
-	if err := rejectSymlinksInPath(destPath, true); err != nil {
-		return err
-	}
-	if info, err := os.Lstat(destPath); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("refusing to overwrite non-regular file %q", destPath)
+	var parts []string
+	for _, p := range strings.FieldsFunc(rest, func(r rune) bool {
+		return r == filepath.Separator || r == '/'
+	}) {
+		if p == "" || p == "." {
+			continue
 		}
-		if !force {
-			return fmt.Errorf("refusing to overwrite existing file %q; pass --force to overwrite", destPath)
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return false, "", nil, "", usageError{msg: "path must name a file"}
+	}
+	leaf = parts[len(parts)-1]
+	if leaf == "." || leaf == ".." {
+		return false, "", nil, "", usageError{msg: "path must name a file"}
+	}
+	dirParts = parts[:len(parts)-1]
+	return isAbs, vol, dirParts, leaf, nil
+}
+
+// splitRawDir splits an uncleaned directory path into (isAbs, volume, dirParts).
+func splitRawDir(raw string) (isAbs bool, vol string, dirParts []string, err error) {
+	if strings.TrimSpace(raw) == "" {
+		return false, "", nil, usageError{msg: "directory path is empty"}
+	}
+	vol = filepath.VolumeName(raw)
+	rest := strings.TrimPrefix(raw, vol)
+	isAbs = filepath.IsAbs(raw)
+	if isAbs {
+		rest = strings.TrimLeft(rest, string(filepath.Separator)+"/")
+	}
+	for _, p := range strings.FieldsFunc(rest, func(r rune) bool {
+		return r == filepath.Separator || r == '/'
+	}) {
+		if p == "" || p == "." {
+			continue
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		dirParts = append(dirParts, p)
 	}
+	return isAbs, vol, dirParts, nil
+}
 
-	dir := filepath.Dir(destPath)
-	dirPerm := os.FileMode(0o755)
-	fileMode := os.FileMode(0o666)
-	if private {
-		dirPerm = 0o700
-		fileMode = 0o600
+func validateSingleLeaf(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return fmt.Errorf("invalid filename %q", name)
 	}
-	if err := mkdirAllNoSymlinks(dir, dirPerm); err != nil {
-		return err
-	}
-
-	tmp, err := createTempFileWithMode(dir, fileMode)
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	removeTmp := true
-	defer func() {
-		if removeTmp {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := writeFn(tmp); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
-	if err := rejectSymlinksInPath(destPath, true); err != nil {
-		return err
-	}
-
-	if !force {
-		// os.Link is atomic and fails with ErrExist if destPath already exists, preventing overwrite races.
-		if err := os.Link(tmpName, destPath); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return fmt.Errorf("refusing to overwrite existing file %q; pass --force to overwrite", destPath)
-			}
-			return err
-		}
-		// Keep removeTmp=true so the temporary hardlink is unlinked after destPath is linked.
-		return nil
-	}
-
-	if info, err := os.Lstat(destPath); err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing to overwrite non-regular file %q", destPath)
-	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		return err
-	}
-	removeTmp = false
 	return nil
 }
 
-func isSamePathOrFile(a, b string) bool {
-	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+func isProtectedByPath(destPath string, protectedPaths []string) bool {
+	if len(protectedPaths) == 0 || destPath == "" {
 		return false
 	}
-	absA, errA := filepath.Abs(a)
-	absB, errB := filepath.Abs(b)
-	if errA == nil && errB == nil && filepath.Clean(absA) == filepath.Clean(absB) {
-		return true
-	}
-	fiA, errA := os.Lstat(a)
-	fiB, errB := os.Lstat(b)
-	if errA == nil && errB == nil && os.SameFile(fiA, fiB) {
-		return true
+	absDest, errDest := filepath.Abs(destPath)
+	cleanDest := filepath.Clean(destPath)
+	for _, p := range protectedPaths {
+		if p == "" {
+			continue
+		}
+		if cleanDest == filepath.Clean(p) {
+			return true
+		}
+		if errDest == nil {
+			if absP, errP := filepath.Abs(p); errP == nil && filepath.Clean(absDest) == filepath.Clean(absP) {
+				return true
+			}
+		}
 	}
 	return false
 }
+
+func isProtectedByFileInfo(fi os.FileInfo, protectedPaths []string) bool {
+	if fi == nil || len(protectedPaths) == 0 {
+		return false
+	}
+	for _, p := range protectedPaths {
+		if p == "" {
+			continue
+		}
+		if pfi, err := os.Lstat(p); err == nil && os.SameFile(fi, pfi) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateOpenedRegularFile(f *os.File, path string, requirePrivate bool) (os.FileInfo, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, usageError{msg: fmt.Sprintf("%q is not a regular file", path)}
+	}
+	if requirePrivate && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("secret file %q permissions %04o are too permissive (require 0600)", path, info.Mode().Perm())
+	}
+	return info, nil
+}
+
+var errOverwriteRefused = errors.New("destination file already exists")
