@@ -302,6 +302,71 @@ func TestTokenSourceChainedFailedPersistRetainsDurablePredecessor(t *testing.T) 
 	}
 }
 
+func TestPendingRotationDoesNotClobberNewerAccessTokenWhenRefreshUnchanged(t *testing.T) {
+	if !fileStoreSupported {
+		t.Skip("FileStore unsupported on this platform")
+	}
+	t.Parallel()
+
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		// Canvas keeps refresh_token unchanged (omits it) while rotating access_token.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "acc-v" + string(rune('0'+n)),
+			"expires_in":   3600,
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "shared.json")
+	realStore := NewFileStore(path)
+	if err := realStore.Update(context.Background(), func(s *Session) error {
+		*s = Session{
+			BaseURL:      srv.URL,
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			Token:        Token{AccessToken: "acc-expired", RefreshToken: "stable-ref", Expiry: now.Add(-time.Minute)},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Source 1 fails to persist after refreshing acc-v1.
+	flaky1 := &failOnceWrapStore{inner: realStore, failNext: true}
+	ts1, _ := NewTokenSource(TokenSourceConfig{
+		Store: flaky1,
+		OAuth: &OAuthClient{HTTPClient: srv.Client(), Now: func() time.Time { return now }},
+		Now:   func() time.Time { return now },
+	})
+	if _, err := ts1.Token(context.Background()); err == nil {
+		t.Fatal("expected ts1 first persist failure")
+	}
+
+	// Source 2 refreshes and successfully commits acc-v2 to the shared FileStore (same refresh_token).
+	ts2, _ := NewTokenSource(TokenSourceConfig{
+		Store: NewFileStore(path),
+		OAuth: &OAuthClient{HTTPClient: srv.Client(), Now: func() time.Time { return now }},
+		Now:   func() time.Time { return now },
+	})
+	tok2, err := ts2.Token(context.Background())
+	if err != nil || tok2 != "acc-v2" {
+		t.Fatalf("ts2 got %q (err=%v), want acc-v2", tok2, err)
+	}
+
+	// Source 1 retries: must adopt newer acc-v2 from disk, NOT clobber it with older pending acc-v1!
+	tok1, err := ts1.Token(context.Background())
+	if err != nil || tok1 != "acc-v2" {
+		t.Fatalf("ts1 clobbered newer token: got %q (err=%v), want acc-v2", tok1, err)
+	}
+	onDisk, err := realStore.Load(context.Background())
+	if err != nil || onDisk.Token.AccessToken != "acc-v2" {
+		t.Fatalf("disk token was clobbered: got %q (err=%v), want acc-v2", onDisk.Token.AccessToken, err)
+	}
+}
+
 func TestSameOriginRejectsUnicodeKelvinSpoofAndNilURLClosesBody(t *testing.T) {
 	t.Parallel()
 
@@ -655,6 +720,33 @@ func (f *failNTimesCommitStore) Update(_ context.Context, fn func(*Session) erro
 	}
 	f.sess = draft
 	return nil
+}
+
+type failOnceWrapStore struct {
+	inner    Store
+	mu       sync.Mutex
+	failNext bool
+}
+
+func (f *failOnceWrapStore) Load(ctx context.Context) (Session, error) { return f.inner.Load(ctx) }
+func (f *failOnceWrapStore) Update(ctx context.Context, fn func(*Session) error) error {
+	f.mu.Lock()
+	shouldFail := f.failNext
+	if shouldFail {
+		f.failNext = false
+	}
+	f.mu.Unlock()
+	if shouldFail {
+		sess, err := f.inner.Load(ctx)
+		if err != nil && !errors.Is(err, ErrNotLoggedIn) {
+			return err
+		}
+		if err := fn(&sess); err != nil {
+			return err
+		}
+		return errors.New("simulated disk write failure")
+	}
+	return f.inner.Update(ctx, fn)
 }
 
 type trackCloseBody struct {

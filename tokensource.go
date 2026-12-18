@@ -55,9 +55,11 @@ type RefreshingTokenSource struct {
 	mu     sync.Mutex
 	flight *refreshFlight
 	// pending holds a rotated session whose network refresh succeeded but whose store write failed,
-	// so the rotated refresh token is retained and persisted on the next guarded retry instead of lost.
-	pending     *Session
-	pendingFrom string
+	// so the rotated token is retained and persisted on the next guarded retry ONLY if the store
+	// still holds the exact pre-rotation (RefreshToken, AccessToken) pair.
+	pending            *Session
+	pendingPrevRefresh string
+	pendingPrevAccess  string
 }
 
 // NewTokenSource creates a single-flight RefreshingTokenSource backed by cfg.Store.
@@ -209,18 +211,19 @@ func waitForFlight(ctx context.Context, fl *refreshFlight) (tokenSnapshot, error
 func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, rejectedToken string) (tokenSnapshot, error) {
 	ts.mu.Lock()
 	var pendingCopy *Session
-	var pendingFrom string
+	var pendingPrevRefresh, pendingPrevAccess string
 	if ts.pending != nil {
 		cp := *ts.pending
 		pendingCopy = &cp
-		pendingFrom = ts.pendingFrom
+		pendingPrevRefresh = ts.pendingPrevRefresh
+		pendingPrevAccess = ts.pendingPrevAccess
 	}
 	ts.mu.Unlock()
 
 	var finalSnap tokenSnapshot
 	var rotated *Session
-	var rotatedFrom string
-	var consumedPending bool
+	var rotatedPrevRefresh, rotatedPrevAccess string
+	var clearPending bool
 
 	err := ts.store.Update(ctx, func(s *Session) error {
 		if s.Empty() {
@@ -232,21 +235,21 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		}
 		s.BaseURL = norm
 
-		// Remember the durable on-disk refresh token BEFORE applying any unpersisted pending
-		// rotation so chained failed writes (A->B fails, then B->C fails) still match disk A.
+		// Remember durable on-disk tokens BEFORE applying any unpersisted pending rotation
+		// so chained failed writes still match the durable disk state and never clobber a newer write.
 		durableRefresh := s.Token.RefreshToken
+		durableAccess := s.Token.AccessToken
 
-		// If a previous rotation succeeded over the network but failed to persist,
-		// commit it now if the store still holds the pre-rotation refresh token.
 		if pendingCopy != nil {
 			if s.BaseURL == pendingCopy.BaseURL &&
 				s.ClientID == pendingCopy.ClientID &&
-				s.Token.RefreshToken == pendingFrom {
+				s.Token.RefreshToken == pendingPrevRefresh &&
+				s.Token.AccessToken == pendingPrevAccess {
 				*s = *pendingCopy
-				consumedPending = true
+				clearPending = true
 			} else {
-				// Store was replaced or rotated elsewhere; drop stale pending state.
-				consumedPending = true
+				// Store was replaced or committed a newer access/refresh token elsewhere; discard stale pending.
+				clearPending = true
 			}
 		}
 
@@ -265,26 +268,28 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		*s = refreshed
 		cp := refreshed
 		rotated = &cp
-		rotatedFrom = durableRefresh
+		rotatedPrevRefresh = durableRefresh
+		rotatedPrevAccess = durableAccess
 		finalSnap = tokenSnapshot{baseURL: refreshed.BaseURL, accessToken: refreshed.Token.AccessToken}
 		return nil
 	})
 	if err != nil {
 		if rotated != nil {
-			// Retain rotated session in memory so the next retry can persist it without losing the refresh token.
 			ts.mu.Lock()
 			ts.pending = rotated
-			ts.pendingFrom = rotatedFrom
+			ts.pendingPrevRefresh = rotatedPrevRefresh
+			ts.pendingPrevAccess = rotatedPrevAccess
 			ts.mu.Unlock()
 			return tokenSnapshot{}, fmt.Errorf("canvasauth: token refreshed but failed to persist: %w", err)
 		}
 		return tokenSnapshot{}, err
 	}
 
-	if consumedPending || rotated != nil {
+	if clearPending || rotated != nil {
 		ts.mu.Lock()
 		ts.pending = nil
-		ts.pendingFrom = ""
+		ts.pendingPrevRefresh = ""
+		ts.pendingPrevAccess = ""
 		ts.mu.Unlock()
 	}
 	return finalSnap, nil
