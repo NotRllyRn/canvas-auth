@@ -1,6 +1,6 @@
 # canvas-auth
 
-Headless Canvas LMS OAuth2 token broker, CLI, and library (`github.com/NotRllyRn/canvas-auth`, Go 1.24+, zero external dependencies) for environments where student Personal Access Tokens are disabled.
+Headless Canvas LMS OAuth2 token broker, CLI, and library (`github.com/NotRllyRn/canvas-auth`, Go 1.25+, zero external dependencies) for environments where student Personal Access Tokens are disabled.
 
 ## Commands
 

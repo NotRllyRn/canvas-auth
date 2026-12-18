@@ -526,11 +526,11 @@ func (o *OAuthClient) Refresh(ctx context.Context, current Session) (Session, er
 	if err != nil {
 		return Session{}, &AuthError{Op: "refresh", Description: err.Error()}
 	}
-	if current.ClientID == "" {
-		return Session{}, &AuthError{Op: "refresh", Description: "client_id is required"}
-	}
 	if current.Token.RefreshToken == "" {
 		return Session{}, &AuthError{Op: "refresh", Description: "refresh_token is missing", Err: ErrReauthRequired}
+	}
+	if current.ClientID == "" {
+		return Session{}, &AuthError{Op: "refresh", Description: "client_id is required"}
 	}
 
 	form := url.Values{}
