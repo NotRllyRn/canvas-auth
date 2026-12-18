@@ -3,6 +3,7 @@ package canvasauth
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -255,6 +256,18 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 	}); err == nil {
 		t.Fatal("expected custom DialTLSContext on StorageHTTPClient to be rejected when AllowPrivateStorage=false")
 	}
+	customNextProto := &http.Client{Transport: &http.Transport{
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{
+			"h2": func(string, *tls.Conn) http.RoundTripper { return nil },
+		},
+	}}
+	if _, err := NewClient(ClientConfig{
+		TokenSource:       ts,
+		HTTPClient:        canvasSrv.Client(),
+		StorageHTTPClient: customNextProto,
+	}); err == nil {
+		t.Fatal("expected custom TLSNextProto on StorageHTTPClient to be rejected when AllowPrivateStorage=false")
+	}
 	buf.Reset()
 	if _, err := hardenedSupplied.DownloadFile(context.Background(), 55, &buf); err == nil {
 		t.Fatal("expected hardened supplied StorageHTTPClient to reject loopback storage")
@@ -316,12 +329,17 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 
 		switch r.URL.Path {
 		case "/upload-302":
-			http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/confirm/777", http.StatusFound)
+			http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/777/create_success", http.StatusFound)
 		case "/upload-302-401":
-			http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/confirm/401", http.StatusFound)
+			http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/401/create_success", http.StatusFound)
+		case "/upload-302-arbitrary-route":
+			http.Redirect(w, r, canvasSrv.URL+"/api/v1/courses/10/assignments/20/submissions", http.StatusFound)
 		case "/upload-201":
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 888, "display_name": "notes.txt"})
+		case "/upload-201-location":
+			w.Header().Set("Location", canvasSrv.URL+"/api/v1/files/889")
+			w.WriteHeader(http.StatusCreated)
 		case "/upload-evil-confirm":
 			http.Redirect(w, r, "https://attacker.example/steal-token", http.StatusFound)
 		default:
@@ -344,13 +362,23 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-early-201","file_param":"file","upload_params":{"k":"v"}}`))
 		case "/api/v1/courses/13/files":
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-early-413","file_param":"file","upload_params":{"k":"v"}}`))
-		case "/api/v1/files/confirm/777":
-			if r.Method != http.MethodPost || r.ContentLength != 0 {
-				http.Error(w, "confirm must be POST Content-Length: 0", http.StatusMethodNotAllowed)
+		case "/api/v1/courses/14/files":
+			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-302-arbitrary-route","file_param":"file","upload_params":{"k":"v"}}`))
+		case "/api/v1/courses/15/files":
+			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-201-location","file_param":"file","upload_params":{"k":"v"}}`))
+		case "/api/v1/files/777/create_success":
+			if r.Method != http.MethodPost {
+				http.Error(w, "confirm must be POST", http.StatusMethodNotAllowed)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 777, "display_name": `hw"1.pdf`})
-		case "/api/v1/files/confirm/401":
+		case "/api/v1/files/889":
+			if r.Method != http.MethodGet {
+				http.Error(w, "201 Location fallback must be GET", http.StatusMethodNotAllowed)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 889, "display_name": "loc.txt"})
+		case "/api/v1/files/401/create_success":
 			confirmAttempts.Add(1)
 			http.Error(w, `{}`, http.StatusUnauthorized)
 		case "/api/v1/users/self/files":
@@ -406,7 +434,19 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 		t.Fatalf("Upload (201 branch): f=%+v err=%v", f2, err)
 	}
 
-	// Branch C: Cross-origin confirmation redirect rejected.
+	// Branch B2: 201 Created with Location uses GET to canonical /api/v1/files/<id>.
+	loc201Path, _ := CourseFilesUploadPath(15)
+	f2Loc, err := client.Upload(context.Background(), UploadRequest{
+		InitPath: loc201Path,
+		Name:     "loc.txt",
+		Size:     3,
+		Body:     strings.NewReader("abc"),
+	})
+	if err != nil || f2Loc.ID != 889 {
+		t.Fatalf("Upload (201 Location GET branch): f=%+v err=%v", f2Loc, err)
+	}
+
+	// Branch C: Cross-origin confirmation redirect AND arbitrary same-origin non-create_success routes rejected.
 	badPath, _ := FolderFilesUploadPath(9)
 	if _, err := client.Upload(context.Background(), UploadRequest{
 		InitPath: badPath,
@@ -415,6 +455,15 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 		Body:     strings.NewReader("x"),
 	}); err == nil {
 		t.Fatal("expected cross-origin confirm Location rejection")
+	}
+	arbPath, _ := CourseFilesUploadPath(14)
+	if _, err := client.Upload(context.Background(), UploadRequest{
+		InitPath: arbPath,
+		Name:     "x.txt",
+		Size:     1,
+		Body:     strings.NewReader("x"),
+	}); err == nil {
+		t.Fatal("expected arbitrary same-origin non-create_success confirmation POST rejection")
 	}
 
 	// Branch D: Confirmation GET must NOT replay on 401.
@@ -627,7 +676,7 @@ func TestUploadAndSubmitAssignmentNoReplayAndRejectsSessionSwitch(t *testing.T) 
 	}
 }
 
-func TestWrappedPooledTransportCannotReplayConfirmationGET(t *testing.T) {
+func TestWrappedPooledTransportCannotReplayConfirmationPOST(t *testing.T) {
 	t.Parallel()
 
 	var confirmHits atomic.Int32
@@ -635,7 +684,7 @@ func TestWrappedPooledTransportCannotReplayConfirmationGET(t *testing.T) {
 
 	storageSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/confirm/1", http.StatusFound)
+		http.Redirect(w, r, canvasSrv.URL+"/api/v1/files/1/create_success", http.StatusFound)
 	}))
 	defer storageSrv.Close()
 
@@ -644,7 +693,7 @@ func TestWrappedPooledTransportCannotReplayConfirmationGET(t *testing.T) {
 		case "/api/v1/courses/10/files":
 			// First request establishes a pooled HTTP/1.1 keep-alive connection.
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/put","upload_params":{"k":"v"}}`))
-		case "/api/v1/files/confirm/1":
+		case "/api/v1/files/1/create_success":
 			confirmHits.Add(1)
 			// Simulate server committing confirmation then immediately dropping the reused socket!
 			if hj, ok := w.(http.Hijacker); ok {
@@ -660,8 +709,8 @@ func TestWrappedPooledTransportCannotReplayConfirmationGET(t *testing.T) {
 	}))
 	defer canvasSrv.Close()
 
-	// Wrap canvasSrv's pooled *http.Transport in a custom RoundTripper so oneShotCanvasHTTPClient
-	// cannot unwrap it — the httptrace WroteRequest->GetConn guard must still prevent replay!
+	// Wrap canvasSrv's pooled *http.Transport in a custom RoundTripper: the non-replayable POST
+	// body ensures neither HTTP/1.1 nor HTTP/2 can transparently replay confirmation.
 	pooledWrapped := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			return canvasSrv.Client().Transport.RoundTrip(req)
@@ -808,6 +857,24 @@ func TestDownload401RefreshRejectsSameOriginAccountSwitch(t *testing.T) {
 	}
 	if downloadHits.Load() != 1 {
 		t.Fatalf("retried download under switched account (%d hits)", downloadHits.Load())
+	}
+
+	// Unknown UserID == 0 with empty AccountID must also fail closed on 401 refresh!
+	downloadHits.Store(0)
+	unknownSource := &swapOriginOnRefreshSource{
+		initial: AuthSnapshot{BaseURL: canvasSrv.URL, ClientID: "cid", AccessToken: "u1-stale"},
+		after:   AuthSnapshot{BaseURL: canvasSrv.URL, ClientID: "cid", AccessToken: "u2-fresh"},
+	}
+	unknownClient, _ := NewClient(ClientConfig{
+		TokenSource:         unknownSource,
+		HTTPClient:          canvasSrv.Client(),
+		AllowPrivateStorage: true,
+	})
+	if _, err := unknownClient.DownloadFile(context.Background(), 55, &buf); err == nil {
+		t.Fatal("expected 401 refresh with unknown UserID and empty AccountID to fail closed")
+	}
+	if downloadHits.Load() != 1 {
+		t.Fatalf("retried download with unknown account continuity (%d hits)", downloadHits.Load())
 	}
 }
 

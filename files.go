@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -105,29 +106,38 @@ func buildStorageHTTPClient(supplied *http.Client, allowPrivate bool) (*http.Cli
 		return http.ErrUseLastResponse
 	}
 	newHardenedTransport := func(base *http.Transport) (*http.Transport, error) {
-		var tr *http.Transport
-		if base != nil {
-			if !allowPrivate && (base.DialTLSContext != nil || base.DialTLS != nil) {
+		if base != nil && !allowPrivate {
+			if base.DialTLSContext != nil || base.DialTLS != nil {
 				return nil, errors.New("canvasauth: custom StorageHTTPClient DialTLS cannot enforce public IP checks unless AllowPrivateStorage is enabled")
 			}
-			tr = base.Clone()
-		} else if def, ok := http.DefaultTransport.(*http.Transport); ok {
-			tr = def.Clone()
-		} else {
-			tr = &http.Transport{}
+			if len(base.TLSNextProto) > 0 {
+				return nil, errors.New("canvasauth: custom StorageHTTPClient TLSNextProto cannot enforce public IP checks unless AllowPrivateStorage is enabled")
+			}
+		}
+		var tlsCfg *tls.Config
+		if base != nil && base.TLSClientConfig != nil {
+			tlsCfg = base.TLSClientConfig.Clone()
+		}
+		tr := &http.Transport{
+			TLSClientConfig:       tlsCfg,
+			MaxIdleConns:          32,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
 		}
 		if !allowPrivate {
-			// Clear Proxy and legacy/TLS dial hooks so every HTTP and HTTPS connection
-			// MUST pass through safePublicDialContext.
+			// Build a fresh HTTP/1.1 transport with no Proxy, DialTLS, or TLSNextProto callbacks
+			// so every HTTP and HTTPS storage connection MUST pass through safePublicDialContext.
 			tr.Proxy = nil
-			tr.Dial = nil
-			tr.DialTLS = nil
-			tr.DialTLSContext = nil
+			tr.ForceAttemptHTTP2 = false
+			tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 			dialer := &net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}
 			tr.DialContext = safePublicDialContext(dialer)
+		} else if base != nil {
+			return base.Clone(), nil
 		}
 		return tr, nil
 	}
@@ -501,18 +511,28 @@ func (c *Client) acquireSnapshotMatching(ctx context.Context, pinned *AuthSnapsh
 }
 
 func sameAccountOrigin(a, b AuthSnapshot) bool {
-	return a.BaseURL == b.BaseURL && a.ClientID == b.ClientID && a.UserID == b.UserID
+	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID {
+		return false
+	}
+	if a.UserID != 0 || b.UserID != 0 {
+		return a.UserID == b.UserID
+	}
+	// When UserID is 0, require matching non-empty AccountID so unknown account continuity fails closed.
+	return a.AccountID != "" && a.AccountID == b.AccountID
 }
 
 func sameSessionIdentity(a, b AuthSnapshot) bool {
-	if !sameAccountOrigin(a, b) {
+	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID || a.UserID != b.UserID {
 		return false
 	}
-	// When UserID is unknown (0), require the same bearer token to prevent silent same-origin account switches.
-	if a.UserID == 0 && a.AccessToken != b.AccessToken {
-		return false
+	if a.UserID != 0 {
+		return true
 	}
-	return true
+	if a.AccountID != "" && a.AccountID == b.AccountID {
+		return true
+	}
+	// Fallback when neither UserID nor AccountID is set: require identical bearer token.
+	return a.AccessToken != "" && a.AccessToken == b.AccessToken
 }
 
 // paramPair preserves exact JSON key order for S3/InstFS pre-signed multipart uploads.
@@ -585,7 +605,8 @@ type uploadInitResponse struct {
 //  1. Authenticated POST to req.InitPath on Canvas to obtain upload_url and upload_params.
 //  2. Credential-free streaming multipart POST to upload_url with upload_params in received order
 //     and the file part strictly last (exact Content-Length, no redirects, no replay).
-//  3. Finalize on the Canvas origin (one-shot authenticated GET on 3xx Location, or decode File on 201/200).
+//  3. Finalize on the Canvas origin (non-replayable POST to create_success on 3xx Location,
+//     or decode File / GET file metadata Location on 201/200).
 func (c *Client) Upload(ctx context.Context, req UploadRequest) (File, error) {
 	return c.uploadPinned(ctx, req, nil)
 }
@@ -746,8 +767,8 @@ func (c *Client) uploadPinned(ctx context.Context, req UploadRequest, pinned *Au
 		if storageLoc == "" {
 			return File{}, errors.New("canvasauth: upload redirect missing Location header")
 		}
-		// S3/storage 3xx redirects to Canvas create_success: send POST Content-Length: 0
-		// so Go's net/http never treats the mutating finalization as replayable on any transport.
+		// S3/storage 3xx redirects to Canvas create_success: restrict strictly to create_success
+		// and send a non-replayable POST so neither HTTP/1.1 nor HTTP/2 can retry it.
 		return c.confirmUploadOnCanvas(ctx, snap, canvasBaseU, uploadU, storageLoc, http.MethodPost)
 	}
 
@@ -759,7 +780,8 @@ func (c *Client) uploadPinned(ctx context.Context, req UploadRequest, pinned *Au
 			}
 		}
 		if storageLoc != "" {
-			return c.confirmUploadOnCanvas(ctx, snap, canvasBaseU, uploadU, storageLoc, http.MethodPost)
+			// Per Canvas file_uploads docs, 201 Created Location returns the finalized file metadata via GET.
+			return c.confirmUploadOnCanvas(ctx, snap, canvasBaseU, uploadU, storageLoc, http.MethodGet)
 		}
 		return File{}, errors.New("canvasauth: upload succeeded without file metadata or confirmation Location")
 	}
@@ -777,6 +799,50 @@ func isStdlibTransport(rt http.RoundTripper) bool {
 	_, ok := rt.(*http.Transport)
 	return ok
 }
+
+// isCanvasCreateSuccessPath validates Canvas's file finalization route:
+// /api/v1/files/<id>/create_success or /files/<id>/create_success.
+func isCanvasCreateSuccessPath(p string) bool {
+	trimmed := strings.TrimPrefix(p, "/api/v1")
+	rest, ok := strings.CutPrefix(trimmed, "/files/")
+	if !ok {
+		return false
+	}
+	idStr, ok := strings.CutSuffix(rest, "/create_success")
+	if !ok || idStr == "" {
+		return false
+	}
+	return isAllDigits(idStr)
+}
+
+// isCanvasFileMetadataPath validates Canvas's file metadata or create_success route for 201 GET fallback.
+func isCanvasFileMetadataPath(p string) bool {
+	if isCanvasCreateSuccessPath(p) {
+		return true
+	}
+	trimmed := strings.TrimPrefix(p, "/api/v1")
+	idStr, ok := strings.CutPrefix(trimmed, "/files/")
+	return ok && isAllDigits(idStr)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// emptyNonReplayableBody is a non-http.NoBody empty ReadCloser with GetBody == nil so
+// neither Go's HTTP/1.1 transport nor Go 1.24's HTTP/2 transport considers the POST replayable.
+type emptyNonReplayableBody struct{}
+
+func (emptyNonReplayableBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (emptyNonReplayableBody) Close() error             { return nil }
 
 func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap AuthSnapshot, canvasBaseU, uploadU *url.URL, rawLoc, method string) (File, error) {
 	ref, err := url.Parse(rawLoc)
@@ -798,13 +864,25 @@ func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap AuthSnapshot, c
 		return File{}, errors.New("canvasauth: upload confirmation URL contains unsafe path segments")
 	}
 
-	// Canvas files/:id/create_success accepts POST with Content-Length: 0 (non-replayable
-	// in Go's net/http across all pooled/wrapped HTTP/1.1 and HTTP/2 transports).
-	req, err := http.NewRequestWithContext(ctx, method, confirmU.String(), http.NoBody)
+	if method == http.MethodPost {
+		if !isCanvasCreateSuccessPath(confirmU.Path) {
+			return File{}, errors.New("canvasauth: upload confirmation Location is not a Canvas create_success route")
+		}
+	} else if !isCanvasFileMetadataPath(confirmU.Path) {
+		return File{}, errors.New("canvasauth: upload metadata Location is not a Canvas file route")
+	}
+
+	var body io.Reader
+	if method == http.MethodPost {
+		body = emptyNonReplayableBody{}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, confirmU.String(), body)
 	if err != nil {
 		return File{}, errors.New("canvasauth: failed to construct upload confirmation request")
 	}
-	req.ContentLength = 0
+	if method == http.MethodPost {
+		req.GetBody = nil
+	}
 	req.Close = true
 	req.Header.Set("Authorization", "Bearer "+snap.AccessToken)
 	req.Header.Set("Accept", "application/json")
@@ -846,8 +924,8 @@ func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap AuthSnapshot, c
 	return f, nil
 }
 
-// oneShotCanvasHTTPClient disables keep-alives on cloned *http.Transport so Go's HTTP transport
-// cannot transparently replay a mutating GET (like Canvas upload finalization) on a stale pooled socket.
+// oneShotCanvasHTTPClient disables keep-alives and HTTP/2 on cloned *http.Transport so Go's
+// transport cannot transparently replay a mutating finalization request on a reused socket.
 func (c *Client) oneShotCanvasHTTPClient() *http.Client {
 	cp := *c.httpClient
 	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -858,11 +936,15 @@ func (c *Client) oneShotCanvasHTTPClient() *http.Client {
 		if def, ok := http.DefaultTransport.(*http.Transport); ok {
 			cl := def.Clone()
 			cl.DisableKeepAlives = true
+			cl.ForceAttemptHTTP2 = false
+			cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 			cp.Transport = cl
 		}
 	case *http.Transport:
 		cl := tr.Clone()
 		cl.DisableKeepAlives = true
+		cl.ForceAttemptHTTP2 = false
+		cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 		cp.Transport = cl
 	}
 	return &cp
