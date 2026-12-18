@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,19 +57,81 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 
 	var badPaginatedJSON atomic.Bool
 	var lastGraphQLBody atomic.Value
+	// Deep JSON should not expand quadratically when printed.
+	deepJSON := strings.Repeat("[", 128) + "0" + strings.Repeat("]", 128)
+	firstCourse := `{"id":10,"name":"CS 101","enrollments":[{"computed_current_score":97.5}],"extra":` + deepJSON + "}"
+	const secondCourse = `{"id":20,"name":"CS 102","enrollments":[{"computed_current_score":null}]}`
+	resources := []struct {
+		args  []string
+		path  string
+		query url.Values
+		body  string
+	}{
+		{
+			args: []string{"whoami"},
+			path: "/api/v1/users/self",
+			body: `{"id":7,"name":"Ada","pronouns":"she/her","extra":` + deepJSON + "}",
+		},
+		{
+			args:  []string{"courses", "--state", "completed", "--include", "total_scores", "--include", "term"},
+			path:  "/api/v1/courses",
+			query: url.Values{"enrollment_state": {"completed"}, "include[]": {"total_scores", "term"}},
+			body:  "[" + firstCourse + "," + secondCourse + "]",
+		},
+		{
+			args:  []string{"assignments", "--course", "10", "--bucket", "upcoming", "--order-by", "due_at", "--include", "submission"},
+			path:  "/api/v1/courses/10/assignments",
+			query: url.Values{"bucket": {"upcoming"}, "order_by": {"due_at"}, "include[]": {"submission"}},
+			body:  `[{"id":20,"name":"Homework","submission":{"id":9007199254740993,"score":0,"late":false}}]`,
+		},
+		{
+			args:  []string{"modules", "--course", "10"},
+			path:  "/api/v1/courses/10/modules",
+			query: url.Values{"include[]": {"items"}},
+			body:  `[{"id":30,"name":"Week 1","prerequisite_module_ids":[5],"items":[{"id":40,"title":"Reading","type":"Page","completion_requirement":{"type":"must_view","completed":false}}]}]`,
+		},
+		{
+			args:  []string{"files", "--course", "10", "--search", "week 1", "--sort", "name"},
+			path:  "/api/v1/courses/10/files",
+			query: url.Values{"search_term": {"week 1"}, "sort": {"name"}},
+			body:  `[{"id":50,"display_name":"Week 1.pdf","locked":false,"hidden_for_user":true}]`,
+		},
+	}
 
 	var canvasSrv *httptest.Server
 	canvasSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, resource := range resources {
+			if r.URL.Path != resource.path {
+				continue
+			}
+			query := r.URL.Query()
+			if r.URL.Path == "/api/v1/courses" && query.Get("page") == "2" {
+				_, _ = io.WriteString(w, "["+secondCourse+"]")
+				return
+			}
+			query.Del("per_page")
+			if query.Encode() != resource.query.Encode() {
+				t.Errorf("%s query = %v, want %v", r.URL.Path, query, resource.query)
+				http.Error(w, "unexpected query", http.StatusBadRequest)
+				return
+			}
+			if r.URL.Path == "/api/v1/courses" {
+				w.Header().Set("Link", fmt.Sprintf("<%s/api/v1/courses?page=2>; rel=\"next\"", canvasSrv.URL))
+				_, _ = io.WriteString(w, "["+firstCourse+"]")
+				return
+			}
+			_, _ = io.WriteString(w, resource.body)
+			return
+		}
+
 		switch r.URL.Path {
-		case "/api/v1/users/self":
-			_, _ = w.Write([]byte(`{"id":7,"name":"Ada"}`))
-		case "/api/v1/courses":
+		case "/api/v1/paged":
 			if badPaginatedJSON.Load() {
 				_, _ = w.Write([]byte("NOT-JSON-AT-ALL"))
 				return
 			}
 			if r.URL.Query().Get("page") == "" {
-				w.Header().Set("Link", fmt.Sprintf("<%s/api/v1/courses?page=2>; rel=\"next\"", canvasSrv.URL))
+				w.Header().Set("Link", fmt.Sprintf("<%s/api/v1/paged?page=2>; rel=\"next\"", canvasSrv.URL))
 				_, _ = w.Write([]byte("[\n  {\n    \"id\": 10,\n    \"name\": \"CS 101\"\n  }\n]"))
 			} else {
 				_, _ = w.Write([]byte(`[{"id":20,"name":"CS 102"}]`))
@@ -80,6 +143,10 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 				Query string `json:"query"`
 			}
 			_ = json.Unmarshal(raw, &body)
+			if body.Query == "query { deep }" {
+				fmt.Fprintf(w, `{"data":{"deep":%s}}`, deepJSON)
+				return
+			}
 			if strings.Contains(body.Query, "fail") {
 				_, _ = w.Write([]byte(`{"data":null,"errors":[{"message":"denied"}]}`))
 				return
@@ -130,6 +197,46 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 			defaultStoreFn: func() (string, error) { return filepath.Join(t.TempDir(), "unused.json"), nil },
 		}, &out, &errBuf
 	}
+
+	t.Run("resource JSON", func(t *testing.T) {
+		for _, resource := range resources {
+			t.Run(resource.args[0], func(t *testing.T) {
+				a, out, stderr := makeApp(strings.NewReader(""))
+				if code := a.run(context.Background(), resource.args); code != exitOK {
+					t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+				}
+				if out.Len() > 8*len(resource.body) {
+					t.Errorf("JSON output was %d bytes for a %d-byte resource", out.Len(), len(resource.body))
+				}
+				decode := func(body string) any {
+					t.Helper()
+					if !json.Valid([]byte(body)) {
+						t.Fatalf("invalid JSON: %s", body)
+					}
+					dec := json.NewDecoder(strings.NewReader(body))
+					dec.UseNumber()
+					var value any
+					if err := dec.Decode(&value); err != nil {
+						t.Fatal(err)
+					}
+					return value
+				}
+				if !reflect.DeepEqual(decode(out.String()), decode(resource.body)) {
+					t.Errorf("got %s\nwant %s", out.String(), resource.body)
+				}
+			})
+		}
+	})
+
+	t.Run("compact GraphQL", func(t *testing.T) {
+		a, out, stderr := makeApp(strings.NewReader(""))
+		if code := a.run(t.Context(), []string{"graphql", "--query", "query { deep }"}); code != exitOK {
+			t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+		}
+		if strings.TrimSpace(out.String()) != `{"data":{"deep":`+deepJSON+`}}` {
+			t.Fatal("expected compact GraphQL envelope")
+		}
+	})
 
 	// Secret stdout guard ALWAYS refuses bundle & token without explicit --unsafe-stdout.
 	a, out, _ := makeApp(strings.NewReader(""))
@@ -184,7 +291,7 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 
 	// api --all compacts NDJSON across pages and fails on malformed JSON.
 	a, out, errBuf = makeApp(strings.NewReader(""))
-	if code := a.run(context.Background(), []string{"api", "GET", "/api/v1/courses", "--all"}); code != exitOK {
+	if code := a.run(context.Background(), []string{"api", "GET", "/api/v1/paged", "--all"}); code != exitOK {
 		t.Fatalf("api --all exit=%d stderr=%s", code, errBuf.String())
 	}
 	if lines := strings.Split(strings.TrimSpace(out.String()), "\n"); len(lines) != 2 {
@@ -192,7 +299,7 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 	}
 	badPaginatedJSON.Store(true)
 	a, _, _ = makeApp(strings.NewReader(""))
-	if code := a.run(context.Background(), []string{"api", "GET", "/api/v1/courses", "--all"}); code != exitRuntime {
+	if code := a.run(context.Background(), []string{"api", "GET", "/api/v1/paged", "--all"}); code != exitRuntime {
 		t.Fatalf("api --all malformed JSON exit=%d, want %d", code, exitRuntime)
 	}
 	badPaginatedJSON.Store(false)

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -338,15 +339,7 @@ func (a *app) cmdWhoAmI(ctx context.Context, g globalOpts, args []string) error 
 	if len(pos) > 0 {
 		return usageError{msg: "whoami takes no positional arguments"}
 	}
-	client, _, _, _, _, err := a.openClient(g)
-	if err != nil {
-		return err
-	}
-	u, err := client.WhoAmI(ctx)
-	if err != nil {
-		return err
-	}
-	return a.writeJSON(u)
+	return a.cmdAPI(ctx, g, []string{"/api/v1/users/self"})
 }
 
 func isValidHTTPMethod(m string) bool {
@@ -458,13 +451,7 @@ func (a *app) cmdAPI(ctx context.Context, g globalOpts, args []string) error {
 	if len(rawOut) == 0 {
 		return nil
 	}
-	var pretty bytes.Buffer
-	if json.Indent(&pretty, rawOut, "", "  ") == nil {
-		_, err = fmt.Fprintln(a.stdout, pretty.String())
-		return err
-	}
-	_, err = fmt.Fprintln(a.stdout, string(rawOut))
-	return err
+	return a.writeCompactJSON(rawOut)
 }
 
 func (a *app) cmdGraphQL(ctx context.Context, g globalOpts, args []string) error {
@@ -520,17 +507,39 @@ func (a *app) cmdGraphQL(ctx context.Context, g globalOpts, args []string) error
 	raw, gqlErr := client.GraphQLRaw(ctx, query, vars)
 	var writeErr error
 	if len(raw) > 0 {
-		var pretty bytes.Buffer
-		if json.Indent(&pretty, raw, "", "  ") == nil {
-			_, writeErr = fmt.Fprintln(a.stdout, pretty.String())
-		} else {
-			_, writeErr = fmt.Fprintln(a.stdout, string(raw))
-		}
+		writeErr = a.writeCompactJSON(raw)
 	}
 	if gqlErr != nil {
 		return gqlErr
 	}
 	return writeErr
+}
+
+// Indentation can grow quadratically with the depth of an arbitrary Canvas response.
+func (a *app) writeCompactJSON(v any) error {
+	enc := json.NewEncoder(a.stdout)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
+}
+
+// List shortcuts return one array. Keep the original JSON objects so new Canvas
+// fields and include[] expansions survive without changing the Go resource types.
+func (a *app) writeList(ctx context.Context, g globalOpts, path string, query url.Values) error {
+	client, _, _, _, _, err := a.openClient(g)
+	if err != nil {
+		return err
+	}
+	for key, values := range query {
+		query[key] = slices.DeleteFunc(values, func(s string) bool { return s == "" })
+	}
+	items, err := canvasauth.Paginate[json.RawMessage](ctx, client, path, query)
+	if err != nil {
+		return err
+	}
+	if items == nil {
+		items = []json.RawMessage{}
+	}
+	return a.writeCompactJSON(items)
 }
 
 func (a *app) cmdCourses(ctx context.Context, g globalOpts, args []string) error {
@@ -547,18 +556,10 @@ func (a *app) cmdCourses(ctx context.Context, g globalOpts, args []string) error
 	if len(pos) > 0 {
 		return usageError{msg: "courses takes no positional arguments"}
 	}
-	client, _, _, _, _, err := a.openClient(g)
-	if err != nil {
-		return err
-	}
-	courses, err := client.ListCourses(ctx, canvasauth.CoursesOptions{
-		EnrollmentState: state,
-		Include:         includes,
+	return a.writeList(ctx, g, "/api/v1/courses", url.Values{
+		"enrollment_state": {state},
+		"include[]":        includes,
 	})
-	if err != nil {
-		return err
-	}
-	return a.writeJSON(courses)
 }
 
 func (a *app) cmdAssignments(ctx context.Context, g globalOpts, args []string) error {
@@ -585,19 +586,11 @@ func (a *app) cmdAssignments(ctx context.Context, g globalOpts, args []string) e
 	if courseID <= 0 {
 		return usageError{msg: "assignments requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
-	client, _, _, _, _, err := a.openClient(g)
-	if err != nil {
-		return err
-	}
-	items, err := client.ListAssignments(ctx, courseID, canvasauth.AssignmentsOptions{
-		Bucket:  bucket,
-		OrderBy: orderBy,
-		Include: includes,
+	return a.writeList(ctx, g, fmt.Sprintf("/api/v1/courses/%d/assignments", courseID), url.Values{
+		"include[]": includes,
+		"bucket":    {bucket},
+		"order_by":  {orderBy},
 	})
-	if err != nil {
-		return err
-	}
-	return a.writeJSON(items)
 }
 
 func (a *app) cmdModules(ctx context.Context, g globalOpts, args []string) error {
@@ -621,15 +614,11 @@ func (a *app) cmdModules(ctx context.Context, g globalOpts, args []string) error
 	if courseID <= 0 {
 		return usageError{msg: "modules requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
-	client, _, _, _, _, err := a.openClient(g)
-	if err != nil {
-		return err
+	q := url.Values{}
+	if includeItems {
+		q.Set("include[]", "items")
 	}
-	mods, err := client.ListModules(ctx, courseID, includeItems)
-	if err != nil {
-		return err
-	}
-	return a.writeJSON(mods)
+	return a.writeList(ctx, g, fmt.Sprintf("/api/v1/courses/%d/modules", courseID), q)
 }
 
 func (a *app) cmdFiles(ctx context.Context, g globalOpts, args []string) error {
@@ -654,18 +643,10 @@ func (a *app) cmdFiles(ctx context.Context, g globalOpts, args []string) error {
 	if courseID <= 0 {
 		return usageError{msg: "files requires --course <id> (or CANVAS_COURSE_ID)"}
 	}
-	client, _, _, _, _, err := a.openClient(g)
-	if err != nil {
-		return err
-	}
-	files, err := client.ListFiles(ctx, courseID, canvasauth.FilesOptions{
-		SearchTerm: search,
-		Sort:       sortBy,
+	return a.writeList(ctx, g, fmt.Sprintf("/api/v1/courses/%d/files", courseID), url.Values{
+		"search_term": {search},
+		"sort":        {sortBy},
 	})
-	if err != nil {
-		return err
-	}
-	return a.writeJSON(files)
 }
 
 func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) error {
