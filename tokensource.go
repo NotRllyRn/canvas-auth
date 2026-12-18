@@ -2,6 +2,8 @@ package canvasauth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,15 +18,34 @@ const (
 	defaultRefreshTimeout = 30 * time.Second
 )
 
-// AuthSnapshot pairs a normalized Canvas origin with the bearer token issued for that exact origin.
+// AuthSnapshot pairs a normalized Canvas origin and account identity with the bearer token
+// issued for that exact session.
 type AuthSnapshot struct {
 	BaseURL     string
+	ClientID    string
+	UserID      int64
+	GrantID     string // non-secret continuity key stable across refresh-token rotation
 	AccessToken string
 }
 
 // String redacts the bearer token.
 func (s AuthSnapshot) String() string {
-	return fmt.Sprintf("AuthSnapshot{base_url=%q, access_token=%s}", s.BaseURL, redactPresence(s.AccessToken))
+	return fmt.Sprintf("AuthSnapshot{base_url=%q, client_id=%q, user_id=%d, access_token=%s}",
+		s.BaseURL, s.ClientID, s.UserID, redactPresence(s.AccessToken))
+}
+
+func sessionGrantID(s Session) string {
+	if s.GrantID != "" {
+		return s.GrantID
+	}
+	if s.Token.RefreshToken != "" {
+		sum := sha256.Sum256([]byte(s.BaseURL + "\x00" + s.ClientID + "\x00" + s.Token.RefreshToken))
+		return "grant:" + hex.EncodeToString(sum[:12])
+	}
+	if s.UserID > 0 {
+		return fmt.Sprintf("user:%d", s.UserID)
+	}
+	return ""
 }
 
 // GoString redacts the bearer token for %#v formatting.
@@ -156,7 +177,14 @@ func (ts *RefreshingTokenSource) Snapshot(ctx context.Context) (AuthSnapshot, er
 			return AuthSnapshot{}, err
 		}
 		if sess.Token.Valid(ts.now(), ts.skew) {
-			return AuthSnapshot{BaseURL: norm, AccessToken: sess.Token.AccessToken}, nil
+			sess.BaseURL = norm
+			return AuthSnapshot{
+				BaseURL:     norm,
+				ClientID:    sess.ClientID,
+				UserID:      sess.UserID,
+				GrantID:     sessionGrantID(sess),
+				AccessToken: sess.Token.AccessToken,
+			}, nil
 		}
 	}
 
@@ -282,7 +310,13 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		// produced a valid token different from rejectedToken.
 		if s.Token.Valid(ts.now(), ts.skew) &&
 			(rejectedToken == "" || s.Token.AccessToken != rejectedToken) {
-			finalSnap = AuthSnapshot{BaseURL: s.BaseURL, AccessToken: s.Token.AccessToken}
+			finalSnap = AuthSnapshot{
+				BaseURL:     s.BaseURL,
+				ClientID:    s.ClientID,
+				UserID:      s.UserID,
+				GrantID:     sessionGrantID(*s),
+				AccessToken: s.Token.AccessToken,
+			}
 			return nil
 		}
 
@@ -295,7 +329,13 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		rotated = &cp
 		rotatedPrevRefresh = durableRefresh
 		rotatedPrevAccess = durableAccess
-		finalSnap = AuthSnapshot{BaseURL: refreshed.BaseURL, AccessToken: refreshed.Token.AccessToken}
+		finalSnap = AuthSnapshot{
+			BaseURL:     refreshed.BaseURL,
+			ClientID:    refreshed.ClientID,
+			UserID:      refreshed.UserID,
+			GrantID:     sessionGrantID(refreshed),
+			AccessToken: refreshed.Token.AccessToken,
+		}
 		return nil
 	})
 	if err != nil {

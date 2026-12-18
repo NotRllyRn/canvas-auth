@@ -23,30 +23,34 @@ const (
 
 // ClientConfig configures NewClient.
 type ClientConfig struct {
-	TokenSource       SnapshotTokenSource
-	BaseURL           string // optional pinned origin; when set, session origin must match
-	HTTPClient        *http.Client
-	UserAgent         string
-	PerPage           int
-	MaxPages          int
-	MaxResponseBytes  int64
-	MaxTotalBytes     int64
-	MaxPaginateItems  int
-	AllowInsecureHTTP bool // test-only opt-in; production callers should leave false
+	TokenSource         SnapshotTokenSource
+	BaseURL             string       // optional pinned origin; when set, session origin must match
+	HTTPClient          *http.Client // used only for Canvas origin requests
+	StorageHTTPClient   *http.Client // optional separate credential-free client for external storage (S3/CDN)
+	UserAgent           string
+	PerPage             int
+	MaxPages            int
+	MaxResponseBytes    int64
+	MaxTotalBytes       int64
+	MaxPaginateItems    int
+	AllowInsecureHTTP   bool // test-only opt-in; production callers should leave false
+	AllowPrivateStorage bool // test-only opt-in for loopback/private storage servers; leave false in production
 }
 
 // Client is an origin-bound Canvas LMS HTTP API client supporting REST, pagination, and GraphQL.
 type Client struct {
-	tokens           SnapshotTokenSource
-	pinnedBaseURL    string
-	httpClient       *http.Client
-	userAgent        string
-	perPage          int
-	maxPages         int
-	maxResponseBytes int64
-	maxTotalBytes    int64
-	maxPaginateItems int
-	allowInsecure    bool
+	tokens              SnapshotTokenSource
+	pinnedBaseURL       string
+	httpClient          *http.Client
+	storageClient       *http.Client
+	userAgent           string
+	perPage             int
+	maxPages            int
+	maxResponseBytes    int64
+	maxTotalBytes       int64
+	maxPaginateItems    int
+	allowInsecure       bool
+	allowPrivateStorage bool
 }
 
 // NewClient creates a new Canvas API Client backed by cfg.TokenSource.
@@ -99,17 +103,24 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		maxItems = defaultMaxPaginateItems
 	}
 
+	storageHC, err := buildStorageHTTPClient(cfg.StorageHTTPClient, cfg.AllowPrivateStorage)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Client{
-		tokens:           cfg.TokenSource,
-		pinnedBaseURL:    pinned,
-		httpClient:       hc,
-		userAgent:        ua,
-		perPage:          perPage,
-		maxPages:         maxPages,
-		maxResponseBytes: maxResp,
-		maxTotalBytes:    maxTotal,
-		maxPaginateItems: maxItems,
-		allowInsecure:    cfg.AllowInsecureHTTP,
+		tokens:              cfg.TokenSource,
+		pinnedBaseURL:       pinned,
+		httpClient:          hc,
+		storageClient:       storageHC,
+		userAgent:           ua,
+		perPage:             perPage,
+		maxPages:            maxPages,
+		maxResponseBytes:    maxResp,
+		maxTotalBytes:       maxTotal,
+		maxPaginateItems:    maxItems,
+		allowInsecure:       cfg.AllowInsecureHTTP,
+		allowPrivateStorage: cfg.AllowPrivateStorage,
 	}, nil
 }
 
@@ -181,9 +192,34 @@ func (c *Client) doCanvasURL(
 	token := snap.AccessToken
 
 	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
+		reqBody := body
+		var contentLen int64 = -1
+		if !canRetry401 && body != nil {
+			// Prevent http.NewRequestWithContext from auto-attaching GetBody on *bytes.Reader /
+			// *strings.Reader, which Go's HTTP/2 transport uses to replay POSTs on peer errors.
+			switch v := body.(type) {
+			case *bytes.Reader:
+				contentLen = int64(v.Len())
+			case *strings.Reader:
+				contentLen = int64(v.Len())
+			case *bytes.Buffer:
+				contentLen = int64(v.Len())
+			}
+			if rc, ok := body.(io.ReadCloser); ok {
+				reqBody = nonReplayableReadCloser{rc: rc}
+			} else {
+				reqBody = nonReplayableReader{r: body}
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("canvasauth: build request: %w", sanitizeTransportErr(err))
+		}
+		if !canRetry401 && body != nil {
+			req.GetBody = nil
+			if contentLen >= 0 {
+				req.ContentLength = contentLen
+			}
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", "application/json")
@@ -206,12 +242,17 @@ func (c *Client) doCanvasURL(
 				return nil, refreshErr
 			}
 			newOrigin, err := normalizeOrigin(newSnap.BaseURL, c.allowInsecure)
-			if err != nil || newOrigin != snap.BaseURL {
+			if err != nil {
 				return nil, errors.New("canvasauth: session origin changed during token refresh")
+			}
+			newSnap.BaseURL = newOrigin
+			if !sameAccountOrigin(snap, newSnap) {
+				return nil, errors.New("canvasauth: session origin or account changed during token refresh")
 			}
 			if newSnap.AccessToken == "" {
 				return nil, ErrNotLoggedIn
 			}
+			snap = newSnap
 			token = newSnap.AccessToken
 			continue
 		}
@@ -429,3 +470,19 @@ func cloneQuery(q url.Values) url.Values {
 }
 
 func formatInt64(v int64) string { return strconv.FormatInt(v, 10) }
+
+// nonReplayableReader hides *bytes.Reader / *strings.Reader concrete types from
+// http.NewRequestWithContext so Go's HTTP/2 transport cannot auto-replay mutating POSTs.
+type nonReplayableReader struct {
+	r io.Reader
+}
+
+func (n nonReplayableReader) Read(p []byte) (int, error) { return n.r.Read(p) }
+
+// nonReplayableReadCloser preserves io.Closer when callers pass an io.ReadCloser to DoRaw.
+type nonReplayableReadCloser struct {
+	rc io.ReadCloser
+}
+
+func (n nonReplayableReadCloser) Read(p []byte) (int, error) { return n.rc.Read(p) }
+func (n nonReplayableReadCloser) Close() error               { return n.rc.Close() }
