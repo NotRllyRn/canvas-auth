@@ -18,6 +18,10 @@ canvas-auth bundle --unsafe-stdout | gh secret set CANVAS_AUTH_BUNDLE
 
 ## GitHub Actions Example
 
+Use a published [release](https://github.com/NotRllyRn/canvas-auth/releases) and pin its version. The example uses `v0.1.0` on a GitHub-hosted Linux x64 runner. It needs neither a checkout nor a Go installation.
+
+For another repository, store a fine-grained GitHub token with **Contents: read** on the private `NotRllyRn/canvas-auth` repository as `CANVAS_AUTH_RELEASE_TOKEN`. The caller’s default `GITHUB_TOKEN` only covers its own repository. Keep the release token and Canvas bundle in separate steps.
+
 ```yaml
 name: Sync Canvas Coursework
 
@@ -25,6 +29,8 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+
+permissions: {}
 
 concurrency:
   group: canvas-sync
@@ -34,15 +40,48 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     env:
-      CANVAS_AUTH_BUNDLE: ${{ secrets.CANVAS_AUTH_BUNDLE }}
+      VERSION: v0.1.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-      - run: go build -o ./canvas-auth ./cmd/canvas-auth
-      - run: ./canvas-auth courses > courses.json
+      - name: Download the pinned CLI and checksum list
+        env:
+          GH_TOKEN: ${{ secrets.CANVAS_AUTH_RELEASE_TOKEN }}
+        run: |
+          gh release download "$VERSION" --repo NotRllyRn/canvas-auth \
+            --pattern "canvas-auth-$VERSION-linux-amd64" --pattern SHA256SUMS
+      - name: Verify and install
+        run: |
+          asset="canvas-auth-$VERSION-linux-amd64"
+          checksum=$(sha256sum "$asset")
+          grep -Fxq "$checksum" SHA256SUMS
+          install -m 755 "$asset" "$RUNNER_TEMP/canvas-auth"
+          test "$("$RUNNER_TEMP/canvas-auth" --version)" = "$VERSION"
+      - name: Fetch courses
+        env:
+          CANVAS_AUTH_BUNDLE: ${{ secrets.CANVAS_AUTH_BUNDLE }}
+        run: '"$RUNNER_TEMP/canvas-auth" api GET /api/v1/courses --all > "$RUNNER_TEMP/courses.jsonl"'
 ```
+
+The checksum checks for corruption. Anyone who can replace both release assets can also change the checksum. For stronger protection, compare against a SHA-256 digest pinned separately in the consuming repository. Keep the resulting JSON Lines file private.
+
+## Preparing a release
+
+From a clean checkout of the reviewed commit on Linux x64 with Go 1.25+, Bash, GNU coreutils and the GitHub CLI, choose an unused version. The build creates a new output directory and refuses to reuse one.
+
+```bash
+set -euo pipefail
+version=v0.1.0
+out="dist/$version"
+test -z "$(git status --porcelain)"
+tag=$(git ls-remote --tags origin "refs/tags/$version")
+test -z "$tag"
+bash scripts/build-release.sh "$version" "$out"
+(cd "$out" && sha256sum --check SHA256SUMS)
+test "$("$out/canvas-auth-$version-linux-amd64" --version)" = "$version"
+gh release create "$version" "$out"/* --draft --target "$(git rev-parse HEAD)" \
+  --title "$version" --generate-notes
+```
+
+The draft includes Linux and macOS binaries for amd64 and arm64, a Windows amd64 `.exe`, and `SHA256SUMS`. Review the target commit and assets before publishing. Consumers with read access can download the release after publication.
 
 ## Important Rotation & Concurrency Caveats
 

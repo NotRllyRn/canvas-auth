@@ -17,6 +17,9 @@ import (
 	canvasauth "github.com/NotRllyRn/canvas-auth"
 )
 
+// Release builds set version with -ldflags.
+var version = "dev"
+
 const (
 	exitOK      = 0
 	exitRuntime = 1
@@ -75,6 +78,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("canvas-auth", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	var g globalOpts
+	showVersion := fs.Bool("version", false, "print the CLI version and exit")
 	fs.StringVar(&g.storePath, "store", "", "path to credentials JSON file")
 	fs.StringVar(&g.baseURL, "base-url", "", "optional pinned Canvas origin (https://canvas.example.edu)")
 	fs.Usage = func() { a.printUsage() }
@@ -84,6 +88,10 @@ func (a *app) run(ctx context.Context, args []string) int {
 			return exitOK
 		}
 		return exitUsage
+	}
+	if *showVersion {
+		fmt.Fprintln(a.stdout, version)
+		return exitOK
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
@@ -286,6 +294,7 @@ func (a *app) printUsage() {
 	fmt.Fprintln(a.stderr, `canvas-auth — headless Canvas LMS OAuth2 CLI
 
 Global flags (before subcommand):
+  --version         print the CLI version and exit
   --store PATH      credentials file path (mutually exclusive with CANVAS_* env credentials)
   --base-url URL    pin expected Canvas origin (https://canvas.example.edu)
 

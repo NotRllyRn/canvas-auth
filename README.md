@@ -34,7 +34,9 @@ The built-in `List*` and `Get*` resource helpers decode only the fields in their
 
 ## Use the CLI
 
-From a checkout, build and sign in on Linux, macOS or a supported BSD.
+For CI, [install a pinned release binary](docs/ci.md#github-actions-example) without a Go toolchain. Run `canvas-auth --version` to check the installed version. Source builds print `dev`.
+
+To build from a checkout and sign in on Linux, macOS or a supported BSD, run
 
 ```sh
 go build -o ./canvas-auth ./cmd/canvas-auth
