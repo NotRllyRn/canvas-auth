@@ -3,7 +3,6 @@ package canvasauth
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -238,8 +237,7 @@ type Login struct {
 	Mobile       bool
 	Scope        string
 
-	oauth    *OAuthClient
-	verifier string // PKCE verifier for a single local callback, never persisted
+	oauth *OAuthClient
 }
 
 // String redacts client secret and CSRF state.
@@ -284,16 +282,7 @@ func (o *OAuthClient) BeginLogin(opts LoginOptions) (*Login, error) {
 	if redirectURI == "" {
 		redirectURI = o.redirectURI()
 	}
-	// Only the browser-to-loopback hop may use HTTP. Canvas stays HTTPS.
-	var verifier string
-	if _, err := LoopbackAddress(redirectURI); err == nil && !opts.Mobile && opts.RedirectURI != "" {
-		var b [32]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return nil, err
-		}
-		verifier = base64.RawURLEncoding.EncodeToString(b[:])
-	}
-	ru, err := parseAbsoluteURL(redirectURI, verifier != "" || o.allowInsecureHTTP())
+	ru, err := parseAbsoluteURL(redirectURI, o.allowInsecureHTTP())
 	if err != nil {
 		return nil, &AuthError{Op: "begin_login", Description: "invalid redirect_uri"}
 	}
@@ -318,7 +307,6 @@ func (o *OAuthClient) BeginLogin(opts LoginOptions) (*Login, error) {
 		Mobile:       opts.Mobile,
 		Scope:        strings.TrimSpace(opts.Scope),
 		oauth:        o,
-		verifier:     verifier,
 	}, nil
 }
 
@@ -343,11 +331,6 @@ func (l *Login) URL() string {
 	q := url.Values{}
 	q.Set("client_id", l.ClientID)
 	q.Set("response_type", "code")
-	if l.verifier != "" {
-		challenge := sha256.Sum256([]byte(l.verifier))
-		q.Set("code_challenge_method", "S256")
-		q.Set("code_challenge", base64.RawURLEncoding.EncodeToString(challenge[:]))
-	}
 	q.Set("redirect_uri", l.RedirectURI)
 	if l.Purpose != "" {
 		q.Set("purpose", l.Purpose)
@@ -370,7 +353,13 @@ func (l *Login) Complete(ctx context.Context, callbackURL string) (Session, erro
 	if err != nil {
 		return Session{}, err
 	}
-	return l.CompleteWithCode(ctx, code)
+	return l.oauth.ExchangeCode(ctx, ExchangeRequest{
+		BaseURL:      l.BaseURL,
+		ClientID:     l.ClientID,
+		ClientSecret: l.ClientSecret,
+		RedirectURI:  l.RedirectURI,
+		Code:         code,
+	})
 }
 
 // CompleteWithCode exchanges an authorization code directly (bypasses callback URL state verification).
@@ -379,13 +368,13 @@ func (l *Login) CompleteWithCode(ctx context.Context, code string) (Session, err
 	if code == "" {
 		return Session{}, &AuthError{Op: "complete_login", Description: "authorization code is empty"}
 	}
-	return l.oauth.exchangeCode(ctx, ExchangeRequest{
+	return l.oauth.ExchangeCode(ctx, ExchangeRequest{
 		BaseURL:      l.BaseURL,
 		ClientID:     l.ClientID,
 		ClientSecret: l.ClientSecret,
 		RedirectURI:  l.RedirectURI,
 		Code:         code,
-	}, l.verifier)
+	})
 }
 
 // ParseCallbackURL validates that rawURL matches expectedRedirectURI (origin + path) and expectedState,
@@ -484,10 +473,6 @@ type tokenResponse struct {
 
 // ExchangeCode exchanges an OAuth2 authorization code for an access and refresh token.
 func (o *OAuthClient) ExchangeCode(ctx context.Context, req ExchangeRequest) (Session, error) {
-	return o.exchangeCode(ctx, req, "")
-}
-
-func (o *OAuthClient) exchangeCode(ctx context.Context, req ExchangeRequest, verifier string) (Session, error) {
 	baseURL, err := normalizeOrigin(req.BaseURL, o.allowInsecureHTTP())
 	if err != nil {
 		return Session{}, &AuthError{Op: "exchange_code", Description: err.Error()}
@@ -502,9 +487,6 @@ func (o *OAuthClient) exchangeCode(ctx context.Context, req ExchangeRequest, ver
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
-	if verifier != "" {
-		form.Set("code_verifier", verifier)
-	}
 	form.Set("client_id", req.ClientID)
 	if req.ClientSecret != "" {
 		form.Set("client_secret", req.ClientSecret)

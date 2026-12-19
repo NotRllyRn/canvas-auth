@@ -32,11 +32,10 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	fs.SetOutput(a.stderr)
 	var domain, purpose, callbackURL, expectedState, rawCode string
 	var clientID, clientSecretEnv, clientSecretFile, redirectURI, scope string
-	var printURLOnly, listen, secretCommand bool
+	var printURLOnly, secretCommand bool
 	var githubRepo string
 	fs.StringVar(&githubRepo, "github-repo", "", "set CANVAS_AUTH_BUNDLE via gh in OWNER/REPO (no local copy)")
 	fs.BoolVar(&secretCommand, "secret-command", false, "send bundle on stdin to an explicit command after -- (no local copy)")
-	fs.BoolVar(&listen, "listen", false, "receive a registered custom OAuth callback on http://127.0.0.1:PORT/PATH")
 	fs.StringVar(&domain, "domain", "", "Canvas institution domain (e.g. canvas.example.edu)")
 	fs.StringVar(&purpose, "purpose", canvasauth.DefaultPurpose, "token purpose shown in Canvas settings")
 	fs.BoolVar(&printURLOnly, "print-url", false, "print auth URL and state JSON without prompting (for two-step login)")
@@ -90,17 +89,9 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	if clientID == "" && (clientSecretEnv != "" || clientSecretFile != "" || redirectURI != "" || scope != "") {
 		return usageError{msg: "--client-secret-env, --client-secret-file, --redirect-uri, and --scope require --client-id"}
 	}
-	if listen {
-		if clientID == "" || printURLOnly || set["state"] || set["callback"] || set["raw-code"] {
-			return usageError{msg: "--listen requires a fresh interactive login with --client-id and --redirect-uri"}
-		}
-		if _, err := canvasauth.LoopbackAddress(redirectURI); err != nil {
-			return usageError{msg: err.Error()}
-		}
-	} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(redirectURI)), "http:") {
-		return usageError{msg: "HTTP callbacks require --listen and a registered loopback address"}
-	}
-
+	input := bufio.NewScanner(a.stdin)
+	input.Buffer(nil, maxCLIInputBytes+1)
+	fresh := !printURLOnly && !set["raw-code"] && !set["callback"] && !set["state"]
 	var writer *secretWriter
 	if set["github-repo"] || secretCommand {
 		if set["github-repo"] && (githubRepo == "" || secretCommand) {
@@ -108,10 +99,10 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 		}
 		// The destination-specific purpose must be present when Canvas issues
 		// the code. A callback from a previous login may be for another repo.
-		if printURLOnly || set["raw-code"] || set["callback"] || set["state"] {
+		if !fresh {
 			return usageError{msg: "CI setup requires a fresh login for this destination"}
 		}
-		if g.storePath != "" || a.hasEnvCreds() || a.getenv("CANVAS_CREDENTIALS_FILE") != "" {
+		if a.hasStore(g) {
 			return usageError{msg: "CI login conflicts with local or environment stores"}
 		}
 		writer, err = newSecretWriter(githubRepo, tail)
@@ -119,14 +110,15 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 			return err
 		}
 		purpose += " " + writer.label
-	} else if a.interactive && !printURLOnly && !set["callback"] && !set["raw-code"] && !set["state"] &&
-		g.storePath == "" && !a.hasEnvCreds() && a.getenv("CANVAS_CREDENTIALS_FILE") == "" {
-		if err := a.selectLocal(ctx, &g); err != nil {
+	} else if posixPrivateFilesSupported && a.interactive && fresh && !a.hasStore(g) {
+		if err := a.selectLocal(ctx, &g, input); err != nil {
 			return err
 		}
 	}
-	if g.local {
-		purpose += " checkout-" + profileID(g.storePath)
+	if g.localID != "" {
+		purpose += " " + grantLabel("checkout-"+g.localID)
+	} else if writer == nil && !set["purpose"] {
+		purpose = grantLabel(purpose)
 	}
 
 	var clientSecret string
@@ -191,8 +183,6 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 
 	var sess canvasauth.Session
 	switch {
-	case listen:
-		sess, err = a.loopbackLogin(ctx, login)
 	case rawCode != "":
 		sess, err = login.CompleteWithCode(ctx, rawCode)
 	case callbackURL != "":
@@ -206,7 +196,7 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 			fmt.Fprintln(a.stderr, "After signing in, your browser will land on a 404 callback page containing ?code=...")
 		}
 		fmt.Fprint(a.stderr, "Paste the full final callback URL and press Enter: ")
-		line, readErr := readLineWithContext(ctx, a.stdin)
+		line, readErr := readLineWithContext(ctx, input)
 		if readErr != nil {
 			return readErr
 		}
@@ -227,17 +217,22 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 		if err := writer.write(ctx, sess); err != nil {
 			return fmt.Errorf("check Canvas grant %s: %w", writer.label, err)
 		}
-		return a.writeJSON(map[string]any{
-			"status": "ok", "destination": "CI secret", "github_repo": githubRepo, "grant_label": writer.label,
-		})
+		result := map[string]string{"status": "ok", "destination": "CI secret", "grant_label": writer.label}
+		if githubRepo != "" {
+			result["github_repo"] = githubRepo
+		}
+		return a.writeJSON(result)
 	}
 	if err := store.Update(ctx, func(s *canvasauth.Session) error {
+		if s.Token.RefreshToken != "" && sess.Token.RefreshToken == "" {
+			return errors.New("Canvas omitted the refresh token. Keeping the existing profile")
+		}
 		*s = sess
 		return nil
 	}); err != nil {
 		return err
 	}
-	if g.local {
+	if g.localID != "" {
 		fmt.Fprintln(a.stderr, "Use canvas-auth --local before commands in this checkout.")
 	}
 
@@ -1046,28 +1041,17 @@ func parseKeyValues(items []string) (url.Values, error) {
 	return q, nil
 }
 
-func readLineWithContext(ctx context.Context, r io.Reader) (string, error) {
-	type res struct {
-		line string
-		err  error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		line, err := bufio.NewReader(io.LimitReader(r, maxCLIInputBytes+1)).ReadString('\n')
-		if len(line) > maxCLIInputBytes {
-			ch <- res{err: fmt.Errorf("stdin input exceeds %d byte limit", maxCLIInputBytes)}
-			return
-		}
-		if err != nil && errors.Is(err, io.EOF) {
-			err = nil
-		}
-		ch <- res{line: line, err: err}
-	}()
+func readLineWithContext(ctx context.Context, input *bufio.Scanner) (string, error) {
+	done := make(chan bool, 1)
+	go func() { done <- input.Scan() }()
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
-	case out := <-ch:
-		return out.line, out.err
+	case ok := <-done:
+		if !ok {
+			return "", input.Err()
+		}
+		return input.Text(), nil
 	}
 }
 

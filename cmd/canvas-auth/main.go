@@ -40,7 +40,6 @@ type app struct {
 	stderr      io.Writer
 	getenv      func(string) string
 	interactive bool
-	openBrowser func(string)
 
 	// Overridable in tests to point at local TLS httptest servers.
 	newOAuth       func() *canvasauth.OAuthClient
@@ -55,7 +54,6 @@ func newDefaultApp() *app {
 		stderr:      os.Stderr,
 		getenv:      os.Getenv,
 		interactive: terminal(os.Stdin) && terminal(os.Stderr),
-		openBrowser: openSystemBrowser,
 		newOAuth:    func() *canvasauth.OAuthClient { return &canvasauth.OAuthClient{} },
 		newClient: func(ts canvasauth.SnapshotTokenSource, baseURL string) (*canvasauth.Client, error) {
 			return canvasauth.NewClient(canvasauth.ClientConfig{
@@ -76,7 +74,7 @@ func main() {
 type globalOpts struct {
 	storePath string
 	baseURL   string
-	local     bool
+	localID   string
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
@@ -85,7 +83,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 	var g globalOpts
 	showVersion := fs.Bool("version", false, "print the CLI version and exit")
 	fs.StringVar(&g.storePath, "store", "", "path to credentials JSON file")
-	fs.BoolVar(&g.local, "local", false, "use this Git checkout's private profile")
+	var local bool
+	fs.BoolVar(&local, "local", false, "use this Git checkout's private profile")
 	fs.StringVar(&g.baseURL, "base-url", "", "optional pinned Canvas origin (https://canvas.example.edu)")
 	fs.Usage = func() { a.printUsage() }
 
@@ -106,8 +105,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 	}
 
 	g.storePath = strings.TrimSpace(g.storePath)
-	if g.local {
-		if err := a.selectLocal(ctx, &g); err != nil {
+	if local {
+		if err := a.selectLocal(ctx, &g, nil); err != nil {
 			fmt.Fprintln(a.stderr, "error:", err)
 			return exitUsage
 		}
@@ -361,7 +360,7 @@ func (a *app) openStore(g globalOpts) (canvasauth.Store, string, string, error) 
 		store = canvasauth.NewFileStore(filePath)
 		source = "file"
 	default:
-		p, err := a.defaultStoreFn()
+		p, err := a.defaultStorePath()
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -388,7 +387,7 @@ func (a *app) openFileStoreForLogin(g globalOpts) (*canvasauth.FileStore, string
 	if p := strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE")); p != "" {
 		return canvasauth.NewFileStore(p), p, nil
 	}
-	p, err := a.defaultStoreFn()
+	p, err := a.defaultStorePath()
 	if err != nil {
 		return nil, "", err
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -66,6 +67,9 @@ func destinationCallback(code, state string) string {
 
 func destinationGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git is required for testing checkout selection")
+	}
 	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
@@ -84,12 +88,29 @@ func destinationRead(t *testing.T, path string) string {
 	return string(data)
 }
 
+// Answer an optional checkout prompt, then return the OAuth callback using
+// the state from the URL printed by the CLI.
+func loginInput(t *testing.T, a *app, stderr *bytes.Buffer, answer, code string) <-chan string {
+	t.Helper()
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { reader.Close(); writer.Close() })
+	purpose := make(chan string, 1)
+	a.stdin = io.MultiReader(strings.NewReader(answer), reader)
+	a.stderr = &callbackCaptureWriter{buf: stderr, onURL: func(raw string) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			writer.CloseWithError(err)
+			return
+		}
+		purpose <- u.Query().Get("purpose")
+		_, _ = io.WriteString(writer, destinationCallback(code, u.Query().Get("state"))+"\n")
+	}}
+	return purpose
+}
+
 func TestCLICheckoutCredentials(t *testing.T) {
 	if !posixPrivateFilesSupported {
 		t.Skip("private file stores are unavailable on this platform")
-	}
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("Git is required for testing checkout selection")
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	defaultStore := filepath.Join(t.TempDir(), "credentials.json")
@@ -112,9 +133,9 @@ func TestCLICheckoutCredentials(t *testing.T) {
 	if err := os.Mkdir(subdir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	login := func(code string) {
+	login := func(want int, code string) {
 		t.Helper()
-		run(exitOK, "--local", "login", "--domain", domain, "--client-id", "fixture-client",
+		run(want, "--local", "login", "--domain", domain, "--client-id", "fixture-client",
 			"--client-secret-env", "DESTINATION_FIXTURE_CLIENT_SECRET", "--state", "fixture-state",
 			"--callback", destinationCallback(code, "fixture-state"))
 	}
@@ -129,12 +150,14 @@ func TestCLICheckoutCredentials(t *testing.T) {
 		}
 	}
 	t.Chdir(subdir)
-	login("first-checkout")
+	login(exitOK, "first-checkout")
 	t.Chdir(first)
+	status("first-checkout")
+	login(exitRuntime, "no-refresh")
 	status("first-checkout")
 	t.Chdir(second)
 	run(exitAuth, "--local", "status")
-	login("second-checkout")
+	login(exitOK, "second-checkout")
 	status("second-checkout")
 	t.Chdir(subdir)
 	status("first-checkout")
@@ -146,7 +169,20 @@ func TestCLICheckoutCredentials(t *testing.T) {
 			t.Errorf("checkout contains files added by login: %s", got)
 		}
 	}
+	// A nested repository cannot use core.worktree to select the parent profile.
+	destinationGit(t, subdir, "init", "-q")
+	destinationGit(t, subdir, "config", "core.worktree", "../..")
+	run(exitAuth, "--local", "status")
+	login(exitOK, "nested")
+	status("nested")
+	t.Chdir(first)
+	status("first-checkout")
+
 	t.Chdir(t.TempDir())
+	run(exitUsage, "--local", "status")
+	if err := os.Mkdir(".git", 0o700); err != nil {
+		t.Fatal(err)
+	}
 	run(exitUsage, "--local", "status")
 }
 
@@ -216,20 +252,7 @@ exit "${DESTINATION_FIXTURE_EXIT:-0}"
 	}
 	interactive := func(want int, code string, flags ...string) string {
 		t.Helper()
-		reader, writer := io.Pipe()
-		defer reader.Close()
-		defer writer.Close()
-		purpose := make(chan string, 1)
-		a.stdin = reader
-		a.stderr = &callbackCaptureWriter{buf: &stderr, onURL: func(authURL string) {
-			u, err := url.Parse(authURL)
-			if err != nil {
-				_ = writer.CloseWithError(err)
-				return
-			}
-			purpose <- u.Query().Get("purpose")
-			_, _ = io.WriteString(writer, destinationCallback(code, u.Query().Get("state"))+"\n")
-		}}
+		purpose := loginInput(t, a, &stderr, "", code)
 		defer func() { a.stdin, a.stderr = strings.NewReader(""), &stderr }()
 		run(want, append(slices.Clone(base), flags...)...)
 		select {
@@ -312,19 +335,8 @@ func TestCheckoutPrompt(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		var output, prompts bytes.Buffer
-		input, response := io.Pipe()
-		defer input.Close()
-		defer response.Close()
-		a.stdin = io.MultiReader(strings.NewReader(answer+"\n"), input)
 		a.stdout = &output
-		a.stderr = &callbackCaptureWriter{buf: &prompts, onURL: func(raw string) {
-			u, err := url.Parse(raw)
-			if err != nil {
-				response.CloseWithError(err)
-				return
-			}
-			_, _ = io.WriteString(response, destinationCallback(answer, u.Query().Get("state"))+"\n")
-		}}
+		loginInput(t, a, &prompts, answer+"\n", answer)
 		if code := a.run(ctx, []string{"login", "--domain", domain, "--client-id", "fixture-client",
 			"--client-secret-env", "DESTINATION_FIXTURE_CLIENT_SECRET"}); code != exitOK {
 			t.Fatalf("interactive login exit %d", code)
@@ -338,28 +350,6 @@ func TestCheckoutPrompt(t *testing.T) {
 		if err != nil || session.UserName != answer {
 			t.Fatal("wrong local session")
 		}
-	}
-}
-
-func TestListenRequiresRegisteredCustomLogin(t *testing.T) {
-	a, domain, exchanges := newDestinationCLI(t, filepath.Join(t.TempDir(), "credentials.json"))
-	a.stderr, a.stdout = io.Discard, io.Discard
-	const redirect = "http://127.0.0.1:8765/callback"
-	for _, flags := range [][]string{
-		{"--listen"},
-		{"--listen", "--redirect-uri", redirect},
-		{"--client-id", "custom", "--redirect-uri", redirect},
-		{"--listen", "--client-id", "custom", "--redirect-uri", "http://0.0.0.0:8765/callback"},
-		{"--listen", "--client-id", "custom", "--redirect-uri", redirect, "--state", "fixed"},
-		{"--listen", "--client-id", "custom", "--redirect-uri", redirect, "--print-url"},
-		{"--listen", "--client-id", "custom", "--redirect-uri", redirect, "--raw-code", "fixture"},
-	} {
-		if code := a.run(t.Context(), append([]string{"login", "--domain", domain}, flags...)); code != exitUsage {
-			t.Fatalf("expected usage error for %v", flags)
-		}
-	}
-	if exchanges.Load() != 0 {
-		t.Fatal("invalid callback options reached Canvas")
 	}
 }
 
@@ -383,16 +373,32 @@ func TestLocalRejectsConfigSymlinkIntoCheckout(t *testing.T) {
 	}
 }
 
-func TestCheckoutMetadataCannotSelectParentProfile(t *testing.T) {
-	parent := t.TempDir()
-	nested := filepath.Join(parent, "nested")
-	destinationGit(t, parent, "init", "-q")
-	destinationGit(t, parent, "init", "-q", nested)
-	destinationGit(t, nested, "config", "core.worktree", "../..")
-	t.Chdir(nested)
-	a, _, _ := newDestinationCLI(t, filepath.Join(t.TempDir(), "credentials.json"))
+func TestLoginInputPreservesNextLine(t *testing.T) {
+	input := bufio.NewScanner(strings.NewReader("y\ncallback\n"))
+	for _, want := range []string{"y", "callback"} {
+		line, err := readLineWithContext(t.Context(), input)
+		if err != nil || strings.TrimSpace(line) != want {
+			t.Fatalf("missing buffered line %q", want)
+		}
+	}
+}
+
+func TestLocalRejectsRelativeHomeInCheckout(t *testing.T) {
+	if !posixPrivateFilesSupported {
+		t.Skip("private file stores are unavailable on this platform")
+	}
+	root := t.TempDir()
+	destinationGit(t, root, "init", "-q")
+	t.Chdir(root)
+	t.Setenv("HOME", ".config-fixture")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	a, domain, exchanges := newDestinationCLI(t, "")
+	a.defaultStoreFn = canvasauth.DefaultCredentialsPath
 	a.stdout, a.stderr = io.Discard, io.Discard
-	if got := a.run(t.Context(), []string{"--local", "status"}); got != exitUsage {
-		t.Fatalf("checkout resolved outside nearest Git root, exit %d", got)
+	args := []string{"--local", "login", "--domain", domain, "--client-id", "fixture-client",
+		"--client-secret-env", "DESTINATION_FIXTURE_CLIENT_SECRET", "--state", "fixture-state",
+		"--callback", destinationCallback("fixture", "fixture-state")}
+	if got := a.run(t.Context(), args); got != exitUsage || exchanges.Load() != 0 {
+		t.Fatalf("accepted an in-checkout profile through a relative home: exit %d, exchanges %d", got, exchanges.Load())
 	}
 }

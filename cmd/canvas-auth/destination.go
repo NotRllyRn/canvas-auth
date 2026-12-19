@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -29,45 +30,77 @@ func profileID(key string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))[:24]
 }
 
-// Bind local credentials to the checkout path, never to an untrusted remote
-// or a repository-supplied path. Only interactive login offers this choice.
-func (a *app) selectLocal(ctx context.Context, g *globalOpts) error {
-	if g.storePath != "" || a.hasEnvCreds() || a.getenv("CANVAS_CREDENTIALS_FILE") != "" {
+// Only the nearest .git marker matters. Never execute Git or let repository
+// configuration choose another checkout's credentials.
+func checkoutRoot() (string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	dir, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "", err
+	}
+	for {
+		marker := filepath.Join(dir, ".git")
+		info, err := os.Lstat(marker)
+		if err == nil {
+			if info.IsDir() {
+				info, err = os.Lstat(filepath.Join(marker, "HEAD"))
+				if errors.Is(err, os.ErrNotExist) {
+					return "", nil
+				}
+				if err != nil {
+					return "", err
+				}
+			}
+			// Worktrees and submodules have a .git file. Never follow its target.
+			if info.Mode().IsRegular() && info.Size() > 0 {
+				return dir, nil
+			}
+			return "", nil // Unsupported marker. Never fall back to a parent checkout.
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if filepath.Dir(dir) == dir {
+			return "", nil
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+func (a *app) hasStore(g globalOpts) bool {
+	return g.storePath != "" || a.hasEnvCreds() || strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE")) != ""
+}
+
+// A relative HOME would make the default store depend on an untrusted cwd.
+func (a *app) defaultStorePath() (string, error) {
+	path, err := a.defaultStoreFn()
+	if err == nil && !filepath.IsAbs(path) {
+		return "", usageError{msg: "the user config directory must be an absolute path"}
+	}
+	return path, err
+}
+
+// A nil prompt means the user explicitly selected --local.
+func (a *app) selectLocal(ctx context.Context, g *globalOpts, prompt *bufio.Scanner) error {
+	if a.hasStore(*g) {
 		return usageError{msg: "--local conflicts with --store or Canvas environment credentials"}
 	}
-	out, err := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel").Output()
-	if err != nil {
-		if g.local {
-			return usageError{msg: "--local requires a Git working tree and git on PATH"}
-		}
-		return ctx.Err()
-	}
-	root, err := filepath.EvalSymlinks(strings.TrimSuffix(string(out), "\n"))
-	if err != nil || !filepath.IsAbs(root) {
-		return errors.New("invalid Git working tree path")
-	}
-	cwd, err := os.Getwd()
+	root, err := checkoutRoot()
 	if err != nil {
 		return err
 	}
-	cwd, err = filepath.EvalSymlinks(cwd)
-	if err != nil || !inside(root, cwd) {
-		return usageError{msg: "Git working tree does not contain the current directory"}
-	}
-	// core.worktree can point a nested Git repository at a parent checkout.
-	// Require Git to agree with the nearest on-disk checkout marker.
-	for dir := cwd; ; dir = filepath.Dir(dir) {
-		_, err := os.Lstat(filepath.Join(dir, ".git"))
-		if dir == root && err == nil {
-			break
+	if root == "" {
+		if prompt == nil {
+			return usageError{msg: "--local requires a Git checkout"}
 		}
-		if dir == root || !errors.Is(err, os.ErrNotExist) {
-			return usageError{msg: "Git working tree conflicts with the nearest .git directory or file"}
-		}
+		return nil
 	}
-	if !g.local {
+	if prompt != nil {
 		fmt.Fprintf(a.stderr, "Save locally for checkout %q in your private config instead of the default profile? [y/N] ", root)
-		answer, err := readLineWithContext(ctx, a.stdin)
+		answer, err := readLineWithContext(ctx, prompt)
 		if err != nil {
 			return err
 		}
@@ -79,45 +112,64 @@ func (a *app) selectLocal(ctx context.Context, g *globalOpts) error {
 			return usageError{msg: "expected yes or no"}
 		}
 	}
-	defaultPath, err := a.defaultStoreFn()
+	defaultPath, err := a.defaultStorePath()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(filepath.Dir(defaultPath), "checkouts", profileID(root))
+	g.localID = profileID(root)
+	dir := filepath.Join(filepath.Dir(defaultPath), "checkouts", g.localID)
 	resolved, err := resolveConfigDir(dir)
 	if err != nil {
 		return err
 	}
-	if inside(root, dir) || inside(root, resolved) {
-		return errors.New("private config directory is inside the checkout; move it outside before using --local")
+	checkout, err := os.Stat(root)
+	if err != nil {
+		return err
 	}
-	g.local, g.storePath = true, filepath.Join(resolved, "credentials.json")
+	if err := checkOutsideCheckout(checkout, dir); err != nil {
+		return err
+	}
+	if dir != resolved {
+		if err := checkOutsideCheckout(checkout, resolved); err != nil {
+			return err
+		}
+	}
+	g.storePath = filepath.Join(resolved, "credentials.json")
 	return nil
 }
 
-func inside(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	return err == nil && filepath.IsLocal(rel)
-}
-
-// Resolve existing ancestors before creating a new profile. A config symlink
-// can otherwise put a perfectly private credentials file under version control.
-func resolveConfigDir(dir string) (string, error) {
-	var suffix string
+// Compare directory identities so case aliases cannot bypass the check.
+func checkOutsideCheckout(root os.FileInfo, path string) error {
 	for {
-		if _, err := os.Lstat(dir); err == nil {
-			parent, err := filepath.EvalSymlinks(dir)
-			if err != nil {
-				return "", err
-			}
-			return filepath.Join(parent, suffix), nil
-		} else if !errors.Is(err, os.ErrNotExist) || filepath.Dir(dir) == dir {
-			return "", err
+		info, err := os.Stat(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
 		}
-		suffix = filepath.Join(filepath.Base(dir), suffix)
-		dir = filepath.Dir(dir)
+		if err == nil && os.SameFile(root, info) {
+			return usageError{msg: "move the private config directory outside the checkout before using --local"}
+		}
+		if filepath.Dir(path) == path {
+			return nil
+		}
+		path = filepath.Dir(path)
 	}
 }
+
+// Follow config symlinks even when the checkout profile does not exist yet.
+func resolveConfigDir(dir string) (string, error) {
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) || filepath.Dir(dir) == dir {
+		return filepath.EvalSymlinks(dir)
+	}
+	parent, err := resolveConfigDir(filepath.Dir(dir))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(dir)), nil
+}
+
+// Reusing a purpose can rotate the previous access token without issuing
+// a replacement refresh token. Keep a stable repo ID and label each grant.
+func grantLabel(id string) string { return id + "/" + rand.Text()[:12] }
 
 var repoPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}$`)
 
@@ -147,9 +199,7 @@ func newSecretWriter(repo string, argv []string) (*secretWriter, error) {
 	if _, err := exec.LookPath(argv[0]); err != nil {
 		return nil, usageError{msg: "install the selected CI secret command before login"}
 	}
-	// Reusing a purpose can rotate the previous access token without issuing
-	// a replacement refresh token. Keep a stable repo ID and label each grant.
-	label := "ci-" + profileID(key) + "/" + rand.Text()[:12]
+	label := grantLabel("ci-" + profileID(key))
 	return &secretWriter{argv: argv, github: repo != "", label: label}, nil
 }
 
@@ -167,6 +217,7 @@ func (w secretWriter) write(ctx context.Context, sess canvasauth.Session) error 
 	// The helper receives the bundle only via stdin. Even failure diagnostics
 	// can contain secret material, so never forward child output.
 	cmd.Stdin = strings.NewReader(bundle)
+	cmd.WaitDelay = time.Second // Bound pipes inherited by the helper’s children.
 	if w.github {
 		cmd.Env = append(os.Environ(), "GH_HOST=github.com", "GH_PROMPT_DISABLED=1")
 	}

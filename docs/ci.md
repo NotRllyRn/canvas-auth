@@ -35,6 +35,8 @@ canvas-auth --local login --domain canvas.example.edu
 canvas-auth --local status --verify
 ```
 
+Use an absolute config path outside the checkout. Checkout logins and ordinary local logins request fresh grants by default. A custom `--purpose` on an ordinary login keeps its exact value. If Canvas omits a refresh token, the CLI preserves any existing refreshable profile.
+
 The checkout's absolute path selects a private `0600` JSON file under the user config directory, outside the working tree. Subdirectories share it. Moving the checkout changes the profile, and another checkout at the same path can reuse it. Use a trusted config directory. Ordinary commands without `--local` keep their existing credential selection. The CLI never chooses an upload destination from Git metadata.
 
 ### Forgejo and other providers
@@ -63,20 +65,6 @@ sys.exit(0 if conn.getresponse().status in (201, 204) else 1)
 ```
 
 Only use helpers you trust with your entire Canvas session. Include a destination in the arguments, or give each destination a unique `--purpose` if your helper selects it from the environment. Configure the CI platform to expose the secret as `CANVAS_AUTH_BUNDLE` only in the step that needs it.
-
-### Automatic browser callback
-
-The default mobile client uses Instructure's HTTPS callback. [Canvas checks the redirect against the developer key](https://github.com/instructure/canvas-lms/blob/master/lib/canvas/oauth/provider.rb). Only use `--listen` with a custom OAuth client registered for the exact loopback URL. Keep the browser and CLI on the same computer.
-
-```sh
-canvas-auth login --domain canvas.example.edu --github-repo owner/coursework \
-  --client-id "$CLIENT_ID" --client-secret-env CANVAS_CLIENT_SECRET \
-  --redirect-uri http://127.0.0.1:8765/callback --listen
-```
-
-The CLI binds only to `127.0.0.1` on the registered port, tries to open the browser on Linux or macOS and prints a fallback link. After you sign in, the browser delivers the authorization code locally. The CLI checks the callback and random state, then exchanges the code over HTTPS with PKCE (S256). It closes the listener on completion, cancellation or after five minutes. If your institution disallows loopback redirects, use the regular paste-back flow. Keep the login URL and callback private.
-
-[Canvas public clients rotate refresh tokens](https://github.com/instructure/canvas-lms/blob/master/lib/canvas/oauth/grant_types/refresh_token.rb) and can have a short refresh window. For those clients use persistent writable storage and check the school's timeout policy. A static secret cannot sustain nightly runs in that configuration.
 
 ## Exporting an existing session
 
@@ -133,6 +121,10 @@ jobs:
 
 The checksum checks for corruption. Anyone who can replace both release assets can also change the checksum. For stronger protection, compare against a SHA-256 digest pinned separately in the consuming repository. Keep the resulting JSON Lines file private.
 
+## Before scheduling a job
+
+Start with a manual run in a private test repository. Fetch a small resource the account can read and keep the response out of logs. Repeat in a fresh runner after the access token expires, then again after the next expiry to verify that refresh still works. Test uploads and submissions only in a sandbox course. Check the actual permissions, file sizes and rate limits for your job. The CLI does not automatically back off on throttling or replay failed writes.
+
 ## Preparing a release
 
 From a clean checkout of the reviewed commit on Linux x64 with Go 1.25+, Bash, GNU coreutils and the GitHub CLI, choose an unused version. The build creates a new output directory and refuses to reuse one.
@@ -154,6 +146,8 @@ gh release create "$version" "$out"/* --draft --target "$(git rev-parse HEAD)" \
 The draft includes Linux and macOS binaries for amd64 and arm64, a Windows amd64 `.exe`, and `SHA256SUMS`. Review the target commit and assets before publishing. Consumers with read access can download the release after publication.
 
 ## Important Rotation & Concurrency Caveats
+
+[Canvas public clients rotate refresh tokens](https://github.com/instructure/canvas-lms/blob/master/lib/canvas/oauth/grant_types/refresh_token.rb) and can have a short refresh window. For those clients use persistent writable storage and check the school's timeout policy. A static secret cannot sustain nightly runs in that configuration.
 
 - **Access-token rotation**: Refreshing a Canvas grant invalidates the previous access token. Serialize concurrent CI jobs sharing one grant (as shown with `concurrency:` above), or issue separate grants per workflow.
 - **Per-process `EnvStore` memory**: `EnvStore` caches refreshed tokens only for the lifetime of a **single process** (not across separate CLI shell steps). For a single CLI command (as above) or a Go binary sharing one `RefreshingTokenSource`, `CANVAS_AUTH_BUNDLE` avoids redundant refreshes across calls within that process (note that an HTTP 401 after a proactive refresh can still trigger a retry refresh). If a single CI job must run multiple CLI commands, avoid chaining separate `EnvStore` refreshes (either consolidate into one Go program, or use a persistent `0600` `FileStore`).
