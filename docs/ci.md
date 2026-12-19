@@ -8,9 +8,67 @@
 
 Use private directories for credentials. On macOS, BSD and illumos, use trusted paths for local file operations. If another user can replace a directory component with a named pipe during traversal, Go’s `os.Root.OpenRoot` can block before the CLI verifies the opened directory. On illumos, the same risk applies to the input file itself. Prefer Linux for runners with untrusted local users.
 
-## Exporting a Single CI Secret
+## Repository login
 
-After running `canvas-auth login --domain canvas.example.edu` locally, export the versioned bundle directly into your secret store (`--unsafe-stdout` is required explicitly so secrets are never accidentally logged in terminals, files, or CI step logs):
+These login options require a build from this checkout or a release that includes them. They are absent from `v0.1.0`. Run setup on your trusted workstation. For a static CI secret, choose a client with a reusable refresh token. See [rotation and concurrency](#important-rotation--concurrency-caveats).
+
+### GitHub and Blacksmith
+
+Sign in to the GitHub CLI with permission to set Actions secrets. Run this same command for first login and reauthentication.
+
+```sh
+canvas-auth login --domain canvas.example.edu --github-repo owner/coursework
+```
+
+Complete the browser sign-in and paste the callback URL when prompted. After the exchange, the CLI requires a refresh token and passes the encoded session directly to `gh secret set CANVAS_AUTH_BUNDLE` over stdin. This creates or replaces the secret for the specified GitHub.com repo, leaving your local credentials alone. GitHub Actions jobs running on Blacksmith use the same GitHub secret.
+
+Run login separately for each repo. The OAuth purpose includes a stable destination ID and a fresh grant label for each CI login. Canvas can [regenerate the access token for a matching purpose](https://github.com/instructure/canvas-lms/blob/master/lib/canvas/oauth/token.rb) without issuing another refresh token. A fresh label keeps a retry from matching the previous grant. If Canvas omits the refresh token, the CLI leaves the CI secret untouched.
+
+**Keep the returned `grant_label`.** Replacing a secret does not revoke the previous Canvas grant. After verifying the new job, review obsolete grants in Canvas Settings → Approved Integrations, including any created by failed uploads. Check which jobs use a grant before revoking it. Canvas controls token reuse and can invalidate other sessions for the same client. Separate bundles still have the permissions of your Canvas account. Trust everyone who can change the receiving workflow and runner.
+
+### Local checkout
+
+When interactive login detects a Git working tree, it offers to save a local profile. Accept to select this checkout, or decline to use the normal user profile. No Git remote is required. To skip the question and explicitly select the checkout, run
+
+```sh
+canvas-auth --local login --domain canvas.example.edu
+canvas-auth --local status --verify
+```
+
+Use an absolute config path outside the checkout. Checkout logins and ordinary local logins request fresh grants by default. A custom `--purpose` on an ordinary login keeps its exact value. If Canvas omits a refresh token, the CLI preserves any existing refreshable profile.
+
+The checkout's absolute path selects a private `0600` JSON file under the user config directory, outside the working tree. Subdirectories share it. Moving the checkout changes the profile, and another checkout at the same path can reuse it. Use a trusted config directory. Ordinary commands without `--local` keep their existing credential selection. The CLI never chooses an upload destination from Git metadata.
+
+### Forgejo and other providers
+
+Use a trusted CLI or helper that upserts one secret from stdin. Pass its executable and literal arguments after `--`. No shell is inserted. The helper receives the entire base64url bundle without a newline. Keep the secret out of command arguments, logs and temp files. The CLI discards helper output, requires exit code zero and waits up to 60 seconds. If it fails, check provider permissions and rerun login. There is no automatic fallback to disk.
+
+```sh
+canvas-auth login --domain canvas.example.edu --secret-command -- \
+  python3 -I "$HOME/bin/forgejo-secret.py" owner/coursework
+```
+
+For example, save this helper outside your checkout, replace the example host with your trusted Forgejo server and supply `FORGEJO_TOKEN` through your local secret manager. The [Forgejo repository secrets API](https://codeberg.org/forgejo/forgejo/src/branch/forgejo/routers/api/v1/repo/action.go) accepts a JSON `data` field over HTTPS.
+
+```python
+import http.client, json, os, re, sys
+
+repo = sys.argv[1]
+if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (".", ".."):
+    sys.exit(1)
+conn = http.client.HTTPSConnection("forge.example.org", timeout=30)
+conn.request("PUT", f"/api/v1/repos/{repo}/actions/secrets/CANVAS_AUTH_BUNDLE",
+             json.dumps({"data": sys.stdin.read()}),
+             {"Authorization": "token " + os.environ["FORGEJO_TOKEN"],
+              "Content-Type": "application/json"})
+sys.exit(0 if conn.getresponse().status in (201, 204) else 1)
+```
+
+Only use helpers you trust with your entire Canvas session. Include a destination in the arguments, or give each destination a unique `--purpose` if your helper selects it from the environment. Configure the CI platform to expose the secret as `CANVAS_AUTH_BUNDLE` only in the step that needs it.
+
+## Exporting an existing session
+
+On `v0.1.0`, or to intentionally share a local grant, pipe the bundle directly into your secret store. The bundle is base64url-encoded and contains plaintext credentials. Never run the export alone.
 
 ```bash
 canvas-auth bundle --unsafe-stdout | gh secret set CANVAS_AUTH_BUNDLE
@@ -63,6 +121,10 @@ jobs:
 
 The checksum checks for corruption. Anyone who can replace both release assets can also change the checksum. For stronger protection, compare against a SHA-256 digest pinned separately in the consuming repository. Keep the resulting JSON Lines file private.
 
+## Before scheduling a job
+
+Start with a manual run in a private test repository. Fetch a small resource the account can read and keep the response out of logs. Repeat in a fresh runner after the access token expires, then again after the next expiry to verify that refresh still works. Test uploads and submissions only in a sandbox course. Check the actual permissions, file sizes and rate limits for your job. The CLI does not automatically back off on throttling or replay failed writes.
+
 ## Preparing a release
 
 From a clean checkout of the reviewed commit on Linux x64 with Go 1.25+, Bash, GNU coreutils and the GitHub CLI, choose an unused version. The build creates a new output directory and refuses to reuse one.
@@ -84,6 +146,8 @@ gh release create "$version" "$out"/* --draft --target "$(git rev-parse HEAD)" \
 The draft includes Linux and macOS binaries for amd64 and arm64, a Windows amd64 `.exe`, and `SHA256SUMS`. Review the target commit and assets before publishing. Consumers with read access can download the release after publication.
 
 ## Important Rotation & Concurrency Caveats
+
+[Canvas public clients rotate refresh tokens](https://github.com/instructure/canvas-lms/blob/master/lib/canvas/oauth/grant_types/refresh_token.rb) and can have a short refresh window. For those clients use persistent writable storage and check the school's timeout policy. A static secret cannot sustain nightly runs in that configuration.
 
 - **Access-token rotation**: Refreshing a Canvas grant invalidates the previous access token. Serialize concurrent CI jobs sharing one grant (as shown with `concurrency:` above), or issue separate grants per workflow.
 - **Per-process `EnvStore` memory**: `EnvStore` caches refreshed tokens only for the lifetime of a **single process** (not across separate CLI shell steps). For a single CLI command (as above) or a Go binary sharing one `RefreshingTokenSource`, `CANVAS_AUTH_BUNDLE` avoids redundant refreshes across calls within that process (note that an HTTP 401 after a proactive refresh can still trigger a retry refresh). If a single CI job must run multiple CLI commands, avoid chaining separate `EnvStore` refreshes (either consolidate into one Go program, or use a persistent `0600` `FileStore`).
