@@ -45,6 +45,8 @@ go build -o ./canvas-auth ./cmd/canvas-auth
 
 Open the printed link and sign in through your school. Paste the full callback URL into the CLI, even if the callback page displays a 404. Keep this URL private.
 
+Inside a Git checkout, interactive login offers a private profile outside the working tree. If you accept, use `./canvas-auth --local status` and put `--local` before other commands too. See [repository login](docs/ci.md#repository-login) for one-command CI setup, reauthentication and automatic browser callbacks with a registered OAuth client.
+
 ```sh
 ./canvas-auth status --verify
 ./canvas-auth api GET /api/v1/courses --all

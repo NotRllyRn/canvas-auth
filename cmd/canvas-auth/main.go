@@ -35,10 +35,12 @@ type usageError struct {
 func (e usageError) Error() string { return e.msg }
 
 type app struct {
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
-	getenv func(string) string
+	stdin       io.Reader
+	stdout      io.Writer
+	stderr      io.Writer
+	getenv      func(string) string
+	interactive bool
+	openBrowser func(string)
 
 	// Overridable in tests to point at local TLS httptest servers.
 	newOAuth       func() *canvasauth.OAuthClient
@@ -48,11 +50,13 @@ type app struct {
 
 func newDefaultApp() *app {
 	return &app{
-		stdin:    os.Stdin,
-		stdout:   os.Stdout,
-		stderr:   os.Stderr,
-		getenv:   os.Getenv,
-		newOAuth: func() *canvasauth.OAuthClient { return &canvasauth.OAuthClient{} },
+		stdin:       os.Stdin,
+		stdout:      os.Stdout,
+		stderr:      os.Stderr,
+		getenv:      os.Getenv,
+		interactive: terminal(os.Stdin) && terminal(os.Stderr),
+		openBrowser: openSystemBrowser,
+		newOAuth:    func() *canvasauth.OAuthClient { return &canvasauth.OAuthClient{} },
 		newClient: func(ts canvasauth.SnapshotTokenSource, baseURL string) (*canvasauth.Client, error) {
 			return canvasauth.NewClient(canvasauth.ClientConfig{
 				TokenSource: ts,
@@ -72,6 +76,7 @@ func main() {
 type globalOpts struct {
 	storePath string
 	baseURL   string
+	local     bool
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
@@ -80,6 +85,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 	var g globalOpts
 	showVersion := fs.Bool("version", false, "print the CLI version and exit")
 	fs.StringVar(&g.storePath, "store", "", "path to credentials JSON file")
+	fs.BoolVar(&g.local, "local", false, "use this Git checkout's private profile")
 	fs.StringVar(&g.baseURL, "base-url", "", "optional pinned Canvas origin (https://canvas.example.edu)")
 	fs.Usage = func() { a.printUsage() }
 
@@ -100,6 +106,12 @@ func (a *app) run(ctx context.Context, args []string) int {
 	}
 
 	g.storePath = strings.TrimSpace(g.storePath)
+	if g.local {
+		if err := a.selectLocal(ctx, &g); err != nil {
+			fmt.Fprintln(a.stderr, "error:", err)
+			return exitUsage
+		}
+	}
 	if strings.TrimSpace(g.baseURL) != "" {
 		norm, err := normalizeHTTPSOrigin(g.baseURL)
 		if err != nil {
@@ -295,11 +307,12 @@ func (a *app) printUsage() {
 
 Global flags (before subcommand):
   --version         print the CLI version and exit
+  --local           select this Git checkout's profile outside the worktree
   --store PATH      credentials file path (mutually exclusive with CANVAS_* env credentials)
   --base-url URL    pin expected Canvas origin (https://canvas.example.edu)
 
 Commands:
-  login             authenticate via Canvas mobile or custom OAuth2 browser link
+  login             authenticate locally or set a CI secret (see login --help)
   status            show configured origin, user, and token expiry (no secrets)
   bundle            export CANVAS_AUTH_BUNDLE for CI secrets (--out PATH or --unsafe-stdout)
   token             print a valid access token for other tools (requires --unsafe-stdout)

@@ -32,7 +32,11 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	fs.SetOutput(a.stderr)
 	var domain, purpose, callbackURL, expectedState, rawCode string
 	var clientID, clientSecretEnv, clientSecretFile, redirectURI, scope string
-	var printURLOnly bool
+	var printURLOnly, listen, secretCommand bool
+	var githubRepo string
+	fs.StringVar(&githubRepo, "github-repo", "", "set CANVAS_AUTH_BUNDLE via gh in OWNER/REPO (no local copy)")
+	fs.BoolVar(&secretCommand, "secret-command", false, "send bundle on stdin to an explicit command after -- (no local copy)")
+	fs.BoolVar(&listen, "listen", false, "receive a registered custom OAuth callback on http://127.0.0.1:PORT/PATH")
 	fs.StringVar(&domain, "domain", "", "Canvas institution domain (e.g. canvas.example.edu)")
 	fs.StringVar(&purpose, "purpose", canvasauth.DefaultPurpose, "token purpose shown in Canvas settings")
 	fs.BoolVar(&printURLOnly, "print-url", false, "print auth URL and state JSON without prompting (for two-step login)")
@@ -45,9 +49,16 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	fs.StringVar(&redirectURI, "redirect-uri", "", "optional custom OAuth redirect_uri")
 	fs.StringVar(&scope, "scope", "", "optional OAuth scope")
 
-	pos, _, err := parseSubcommandFlags(fs, args)
+	before, tail := args, []string(nil)
+	if i := slices.Index(args, "--"); i >= 0 {
+		before, tail = args[:i], args[i+1:]
+	}
+	pos, set, err := parseSubcommandFlags(fs, before)
 	if err != nil {
 		return err
+	}
+	if !secretCommand {
+		pos = append(pos, tail...)
 	}
 	if len(pos) > 1 || (domain != "" && len(pos) > 0) {
 		return usageError{msg: "usage: login --domain <canvas.example.edu> [flags]"}
@@ -79,6 +90,44 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	if clientID == "" && (clientSecretEnv != "" || clientSecretFile != "" || redirectURI != "" || scope != "") {
 		return usageError{msg: "--client-secret-env, --client-secret-file, --redirect-uri, and --scope require --client-id"}
 	}
+	if listen {
+		if clientID == "" || printURLOnly || set["state"] || set["callback"] || set["raw-code"] {
+			return usageError{msg: "--listen requires a fresh interactive login with --client-id and --redirect-uri"}
+		}
+		if _, err := canvasauth.LoopbackAddress(redirectURI); err != nil {
+			return usageError{msg: err.Error()}
+		}
+	} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(redirectURI)), "http:") {
+		return usageError{msg: "HTTP callbacks require --listen and a registered loopback address"}
+	}
+
+	var writer *secretWriter
+	if set["github-repo"] || secretCommand {
+		if set["github-repo"] && (githubRepo == "" || secretCommand) {
+			return usageError{msg: "specify either --github-repo OWNER/REPO or --secret-command"}
+		}
+		// The destination-specific purpose must be present when Canvas issues
+		// the code. A callback from a previous login may be for another repo.
+		if printURLOnly || set["raw-code"] || set["callback"] || set["state"] {
+			return usageError{msg: "CI setup requires a fresh login for this destination"}
+		}
+		if g.storePath != "" || a.hasEnvCreds() || a.getenv("CANVAS_CREDENTIALS_FILE") != "" {
+			return usageError{msg: "CI login conflicts with local or environment stores"}
+		}
+		writer, err = newSecretWriter(githubRepo, tail)
+		if err != nil {
+			return err
+		}
+		purpose += " " + writer.label
+	} else if a.interactive && !printURLOnly && !set["callback"] && !set["raw-code"] && !set["state"] &&
+		g.storePath == "" && !a.hasEnvCreds() && a.getenv("CANVAS_CREDENTIALS_FILE") == "" {
+		if err := a.selectLocal(ctx, &g); err != nil {
+			return err
+		}
+	}
+	if g.local {
+		purpose += " checkout-" + profileID(g.storePath)
+	}
 
 	var clientSecret string
 	if clientSecretEnv != "" {
@@ -96,7 +145,7 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 
 	var store *canvasauth.FileStore
 	var storePath string
-	if !printURLOnly {
+	if !printURLOnly && writer == nil {
 		store, storePath, err = a.openFileStoreForLogin(g)
 		if err != nil {
 			return err
@@ -142,6 +191,8 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 
 	var sess canvasauth.Session
 	switch {
+	case listen:
+		sess, err = a.loopbackLogin(ctx, login)
 	case rawCode != "":
 		sess, err = login.CompleteWithCode(ctx, rawCode)
 	case callbackURL != "":
@@ -172,11 +223,22 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 		return err
 	}
 
+	if writer != nil {
+		if err := writer.write(ctx, sess); err != nil {
+			return fmt.Errorf("check Canvas grant %s: %w", writer.label, err)
+		}
+		return a.writeJSON(map[string]any{
+			"status": "ok", "destination": "CI secret", "github_repo": githubRepo, "grant_label": writer.label,
+		})
+	}
 	if err := store.Update(ctx, func(s *canvasauth.Session) error {
 		*s = sess
 		return nil
 	}); err != nil {
 		return err
+	}
+	if g.local {
+		fmt.Fprintln(a.stderr, "Use canvas-auth --local before commands in this checkout.")
 	}
 
 	return a.writeJSON(map[string]any{
