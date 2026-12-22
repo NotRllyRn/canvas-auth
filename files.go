@@ -257,49 +257,6 @@ func validateExternalStorageURL(u *url.URL, allowPrivate bool) error {
 	return nil
 }
 
-func (c *Client) doCanvasDownloadHop(ctx context.Context, targetURL string, snap AuthSnapshot) (*http.Response, error) {
-	token := snap.AccessToken
-	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return nil, errors.New("canvasauth: failed to build download request")
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "*/*")
-		req.Header.Set("User-Agent", c.userAgent)
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("canvasauth: download request failed: %w", sanitizeTransportErr(err))
-		}
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
-			_ = resp.Body.Close()
-
-			newSnap, refreshErr := c.tokens.RefreshSnapshotAfter401(ctx, token)
-			if refreshErr != nil {
-				return nil, refreshErr
-			}
-			newOrigin, normErr := normalizeOrigin(newSnap.BaseURL, c.allowInsecure)
-			if normErr != nil {
-				return nil, errors.New("canvasauth: session origin changed during token refresh")
-			}
-			newSnap.BaseURL = newOrigin
-			if !sameAccountOrigin(snap, newSnap) {
-				return nil, errors.New("canvasauth: session origin or account changed during token refresh")
-			}
-			if newSnap.AccessToken == "" {
-				return nil, ErrNotLoggedIn
-			}
-			snap = newSnap
-			token = newSnap.AccessToken
-			continue
-		}
-		return resp, nil
-	}
-	return nil, errors.New("canvasauth: exhausted download attempts")
-}
-
 // fileMetadataRaw distinguishes an explicit "size": 0 from an omitted size field.
 type fileMetadataRaw struct {
 	File
@@ -360,7 +317,7 @@ func (c *Client) getFileMetaPinned(ctx context.Context, fileID int64, pinned *Au
 	if err != nil {
 		return fileMetadataRaw{}, err
 	}
-	resp, err := c.doCanvasURL(ctx, http.MethodGet, fullURL, cleanPath, snap, "", nil, true, false)
+	resp, err := c.doCanvasURL(ctx, http.MethodGet, fullURL, cleanPath, snap, "", nil, false)
 	if err != nil {
 		return fileMetadataRaw{}, err
 	}
@@ -411,22 +368,23 @@ func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Wr
 			leftCanvasOrigin = true
 		}
 
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curU.String(), nil)
+		if err != nil {
+			return DownloadMeta{}, errors.New("canvasauth: failed to build download request")
+		}
 		var resp *http.Response
 		if !leftCanvasOrigin {
 			if hasUnsafePathSegments(curU.EscapedPath()) {
 				return DownloadMeta{}, errors.New("canvasauth: download URL contains unsafe path segments")
 			}
-			resp, err = c.doCanvasDownloadHop(ctx, curU.String(), snap)
+			req.Header.Set("Accept", "*/*")
+			resp, err = c.sendCanvas(req, &snap)
 			if err != nil {
 				return DownloadMeta{}, err
 			}
 		} else {
 			if err := validateExternalStorageURL(curU, c.allowPrivateStorage); err != nil {
 				return DownloadMeta{}, err
-			}
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, curU.String(), nil)
-			if reqErr != nil {
-				return DownloadMeta{}, errors.New("canvasauth: failed to build storage download request")
 			}
 			req.Header.Set("User-Agent", c.userAgent)
 			resp, err = c.storageClient.Do(req)
@@ -664,7 +622,7 @@ func (c *Client) uploadPinned(ctx context.Context, req UploadRequest, pinned *Au
 	if err != nil {
 		return File{}, err
 	}
-	initResp, err := c.doCanvasURL(ctx, http.MethodPost, initFullURL, initCleanPath, snap, "application/x-www-form-urlencoded", strings.NewReader(initForm.Encode()), false, false)
+	initResp, err := c.doCanvasURL(ctx, http.MethodPost, initFullURL, initCleanPath, snap, "application/x-www-form-urlencoded", strings.NewReader(initForm.Encode()), false)
 	if err != nil {
 		return File{}, err
 	}

@@ -32,13 +32,7 @@ func main() {
 	if err != nil || id <= 0 {
 		log.Fatal("set CANVAS_COURSE_ID to a positive course ID")
 	}
-	ts, err := canvasauth.NewTokenSource(canvasauth.TokenSourceConfig{
-		Store: canvasauth.NewEnvStore(nil),
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	client, err := canvasauth.NewClient(canvasauth.ClientConfig{TokenSource: ts})
+	client, err := canvasauth.NewEnvClient()
 	if err != nil {
 		log.Fatal(err)
 	}

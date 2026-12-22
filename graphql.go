@@ -70,7 +70,7 @@ func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[str
 		return nil, err
 	}
 
-	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, snap, "application/json", bytes.NewReader(payload), false, true)
+	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, snap, "application/json", bytes.NewReader(payload), true)
 	if err != nil {
 		return nil, err
 	}

@@ -267,7 +267,7 @@ func verifyPinnedOrigin(pinned, actual string) error {
 		return fmt.Errorf("session origin is invalid: %w", err)
 	}
 	if normActual != pinned {
-		return fmt.Errorf("session origin %q does not match pinned --base-url %q", normActual, pinned)
+		return errors.New("session origin does not match pinned --base-url")
 	}
 	return nil
 }
@@ -312,7 +312,7 @@ Global flags (before subcommand):
 
 Commands:
   login             authenticate locally or set a CI secret (see login --help)
-  status            show configured origin, user, and token expiry (no secrets)
+  status            show local info, --verify live, or --check for private CI diagnostics
   bundle            export CANVAS_AUTH_BUNDLE for CI secrets (--out PATH or --unsafe-stdout)
   token             print a valid access token for other tools (requires --unsafe-stdout)
   whoami            print authenticated Canvas user JSON
