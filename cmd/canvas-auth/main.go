@@ -312,7 +312,7 @@ Global flags (before subcommand):
 
 Commands:
   login             authenticate locally or set a CI secret (see login --help)
-  status            show configured origin, user, and token expiry (no secrets)
+  status            show local info, --verify live, or --check for private CI diagnostics
   bundle            export CANVAS_AUTH_BUNDLE for CI secrets (--out PATH or --unsafe-stdout)
   token             print a valid access token for other tools (requires --unsafe-stdout)
   whoami            print authenticated Canvas user JSON

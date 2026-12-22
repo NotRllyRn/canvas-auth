@@ -99,6 +99,7 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 		switch r.URL.Path {
 		case "/api/v1/files/55":
 			if r.Header.Get("Authorization") != "Bearer canvas-bearer-secret" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 				http.Error(w, `{}`, http.StatusUnauthorized)
 				return
 			}
@@ -125,6 +126,7 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 			})
 		case "/files/55/download":
 			if r.Header.Get("Authorization") != "Bearer canvas-bearer-secret" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 				http.Error(w, `{}`, http.StatusUnauthorized)
 				return
 			}
@@ -838,6 +840,7 @@ func TestDownload401RefreshRejectsSameOriginAccountSwitch(t *testing.T) {
 			})
 		case "/files/55/download":
 			downloadHits.Add(1)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 			http.Error(w, `{}`, http.StatusUnauthorized)
 		default:
 			http.NotFound(w, r)
@@ -925,6 +928,7 @@ func TestHTTP2TLSConfirmationAndDownloadWithRotatedRefreshAndLearnedUserID(t *te
 			})
 		case "/files/321/download":
 			if r.Header.Get("Authorization") != "Bearer fresh-tok-2" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 				http.Error(w, `{}`, http.StatusUnauthorized)
 				return
 			}

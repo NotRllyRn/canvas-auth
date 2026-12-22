@@ -53,6 +53,16 @@ type Client struct {
 	allowPrivateStorage bool
 }
 
+// NewEnvClient reads credentials from CANVAS_AUTH_BUNDLE or Canvas token
+// environment variables on first use. Reuse the client to share refreshes.
+func NewEnvClient() (*Client, error) {
+	ts, err := NewTokenSource(TokenSourceConfig{Store: NewEnvStore(nil)})
+	if err != nil {
+		return nil, err
+	}
+	return NewClient(ClientConfig{TokenSource: ts})
+}
+
 // NewClient creates a new Canvas API Client backed by cfg.TokenSource.
 func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.TokenSource == nil {
@@ -155,7 +165,7 @@ func (c *Client) acquireSnapshot(ctx context.Context) (AuthSnapshot, error) {
 // DoRaw executes an authenticated request against an origin-relative Canvas path.
 // On 2xx responses, the caller owns and must close resp.Body.
 // On non-2xx responses, resp.Body is closed and a sanitized *APIError or *AuthError is returned.
-// Only bodyless GET/HEAD requests are retried once on HTTP 401 after token refresh.
+// Only bodyless GET/HEAD requests are retried once after a 401 Bearer challenge.
 func (c *Client) DoRaw(ctx context.Context, method, path string, query url.Values, contentType string, body io.Reader) (*http.Response, error) {
 	if err := validateRelativePath(path); err != nil {
 		return nil, err
@@ -174,8 +184,7 @@ func (c *Client) DoRaw(ctx context.Context, method, path string, query url.Value
 		return nil, err
 	}
 
-	canRetry401 := (method == http.MethodGet || method == http.MethodHead) && body == nil
-	return c.doCanvasURL(ctx, method, fullURL, cleanPath, snap, contentType, body, canRetry401, false)
+	return c.doCanvasURL(ctx, method, fullURL, cleanPath, snap, contentType, body, false)
 }
 
 func (c *Client) doCanvasURL(
@@ -186,110 +195,139 @@ func (c *Client) doCanvasURL(
 	snap AuthSnapshot,
 	contentType string,
 	body io.Reader,
-	canRetry401 bool,
 	returnNon2xx bool,
 ) (*http.Response, error) {
-	token := snap.AccessToken
-
-	for attempt := 0; attempt < 2; attempt++ {
-		reqBody := body
-		var contentLen int64 = -1
-		if !canRetry401 && body != nil {
-			// Prevent http.NewRequestWithContext from auto-attaching GetBody on *bytes.Reader /
-			// *strings.Reader, which Go's HTTP/2 transport uses to replay POSTs on peer errors.
-			switch v := body.(type) {
-			case *bytes.Reader:
-				contentLen = int64(v.Len())
-			case *strings.Reader:
-				contentLen = int64(v.Len())
-			case *bytes.Buffer:
-				contentLen = int64(v.Len())
-			}
-			if rc, ok := body.(io.ReadCloser); ok {
-				reqBody = nonReplayableReadCloser{rc: rc}
-			} else {
-				reqBody = nonReplayableReader{r: body}
-			}
+	reqBody := body
+	var contentLen int64 = -1
+	if body != nil {
+		// Prevent http.NewRequestWithContext from auto-attaching GetBody on *bytes.Reader /
+		// *strings.Reader, which Go's HTTP/2 transport uses to replay POSTs on peer errors.
+		switch v := body.(type) {
+		case *bytes.Reader:
+			contentLen = int64(v.Len())
+		case *strings.Reader:
+			contentLen = int64(v.Len())
+		case *bytes.Buffer:
+			contentLen = int64(v.Len())
 		}
-		req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
-		if err != nil {
-			return nil, fmt.Errorf("canvasauth: build request: %w", sanitizeTransportErr(err))
+		if rc, ok := body.(io.ReadCloser); ok {
+			reqBody = nonReplayableReadCloser{rc: rc}
+		} else {
+			reqBody = nonReplayableReader{r: body}
 		}
-		if !canRetry401 && body != nil {
-			req.GetBody = nil
-			if contentLen >= 0 {
-				req.ContentLength = contentLen
-			}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("canvasauth: build request: %w", sanitizeTransportErr(err))
+	}
+	if body != nil {
+		req.GetBody = nil
+		if contentLen >= 0 {
+			req.ContentLength = contentLen
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", c.userAgent)
-		if contentType != "" {
-			req.Header.Set("Content-Type", contentType)
-		}
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("canvasauth: %s %s: %w", method, cleanPath, sanitizeTransportErr(err))
-		}
-
-		if resp.StatusCode == http.StatusUnauthorized && canRetry401 && attempt == 0 {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
-			_ = resp.Body.Close()
-
-			newSnap, refreshErr := c.tokens.RefreshSnapshotAfter401(ctx, token)
-			if refreshErr != nil {
-				return nil, refreshErr
-			}
-			newOrigin, err := normalizeOrigin(newSnap.BaseURL, c.allowInsecure)
-			if err != nil {
-				return nil, errors.New("canvasauth: session origin changed during token refresh")
-			}
-			newSnap.BaseURL = newOrigin
-			if !sameAccountOrigin(snap, newSnap) {
-				return nil, errors.New("canvasauth: session origin or account changed during token refresh")
-			}
-			if newSnap.AccessToken == "" {
-				return nil, ErrNotLoggedIn
-			}
-			snap = newSnap
-			token = newSnap.AccessToken
-			continue
-		}
-
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			loc := resp.Header.Get("Location")
-			reqID := requestIDFromHeader(resp.Header)
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
-			_ = resp.Body.Close()
-			if looksLikeLoginRedirect(loc) {
-				return nil, &AuthError{
-					Op:          "api",
-					StatusCode:  resp.StatusCode,
-					Description: "Canvas redirected to login",
-					Err:         ErrReauthRequired,
-				}
-			}
-			return nil, &APIError{
-				Method:    method,
-				Path:      cleanPath,
-				Status:    resp.StatusCode,
-				RequestID: reqID,
-				Message:   "unexpected redirect response",
-			}
-		}
-
-		if !returnNon2xx && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-			apiErr := newFixedAPIError(method, cleanPath, resp)
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
-			_ = resp.Body.Close()
-			return nil, apiErr
-		}
-
-		return resp, nil
+	}
+	req.Header.Set("Accept", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := c.sendCanvas(req, &snap)
+	if err != nil {
+		return nil, fmt.Errorf("canvasauth: %s %s: %w", method, cleanPath, err)
 	}
 
-	return nil, errors.New("canvasauth: exhausted request attempts")
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := resp.Header.Get("Location")
+		reqID := requestIDFromHeader(resp.Header)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
+		_ = resp.Body.Close()
+		if looksLikeLoginRedirect(loc) {
+			return nil, &AuthError{
+				Op:          "api",
+				StatusCode:  resp.StatusCode,
+				Description: "Canvas redirected to login",
+				Err:         ErrReauthRequired,
+			}
+		}
+		return nil, &APIError{
+			Method:    method,
+			Path:      cleanPath,
+			Status:    resp.StatusCode,
+			RequestID: reqID,
+			Message:   "unexpected redirect response",
+		}
+	}
+
+	if !returnNon2xx && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		apiErr := newFixedAPIError(method, cleanPath, resp)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
+		_ = resp.Body.Close()
+		return nil, apiErr
+	}
+
+	return resp, nil
+}
+
+// sendCanvas keeps redirect handling in the caller. Only bodyless reads are
+// replayable, and only once, on a challenge from the pinned Canvas origin.
+func (c *Client) sendCanvas(req *http.Request, snap *AuthSnapshot) (*http.Response, error) {
+	req.Header.Set("User-Agent", c.userAgent)
+	canRetry := req.Body == nil && (req.Method == http.MethodGet || req.Method == http.MethodHead)
+	for {
+		req.Header.Set("Authorization", "Bearer "+snap.AccessToken)
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, sanitizeTransportErr(err)
+		}
+		if !canRetry || resp.StatusCode != http.StatusUnauthorized || !bearerChallenge(resp.Header) {
+			return resp, nil
+		}
+		canRetry = false
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
+		_ = resp.Body.Close()
+		next, err := c.tokens.RefreshSnapshotAfter401(req.Context(), snap.AccessToken)
+		if err != nil {
+			return nil, err
+		}
+		next.BaseURL, err = normalizeOrigin(next.BaseURL, c.allowInsecure)
+		if err != nil || !sameAccountOrigin(*snap, next) {
+			return nil, errors.New("canvasauth: session origin or account changed during token refresh")
+		}
+		if next.AccessToken == "" {
+			return nil, ErrNotLoggedIn
+		}
+		*snap = next
+		req = req.Clone(req.Context())
+	}
+}
+
+// Canvas also uses 401 for permissions. Only a Bearer challenge without
+// an error or with invalid_token is evidence that refreshing may help.
+func bearerChallenge(header http.Header) bool {
+	parts, err := splitHeader(strings.Join(header.Values("WWW-Authenticate"), ","), ',', false)
+	if err != nil {
+		return false
+	}
+	bearer := false
+	for _, part := range parts {
+		// A challenge starts with a scheme. Later comma-separated
+		// parameters (name=value) belong to the preceding scheme.
+		name, value, param := strings.Cut(part, "=")
+		fields := strings.Fields(name)
+		if len(fields) == 0 {
+			return false
+		}
+		if !param || len(fields) > 1 {
+			if bearer {
+				return true
+			}
+			bearer = strings.EqualFold(fields[0], "Bearer")
+		}
+		if bearer && strings.EqualFold(fields[len(fields)-1], "error") {
+			value = strings.TrimSpace(value)
+			return value == "invalid_token" || value == `"invalid_token"`
+		}
+	}
+	return bearer
 }
 
 // Do executes an authenticated JSON or form-encoded request and optionally decodes the JSON response into dst.
@@ -449,15 +487,19 @@ func looksLikeLoginRedirect(loc string) bool {
 		strings.Contains(h, "duosecurity")
 }
 
-// newFixedAPIError constructs a sanitized APIError using only standard HTTP status text
+// newFixedAPIError constructs a sanitized APIError using only fixed status text
 // and a validated request ID so upstream response bodies cannot echo tokens or secrets into logs.
 func newFixedAPIError(method, cleanPath string, resp *http.Response) *APIError {
+	message := http.StatusText(resp.StatusCode)
+	if resp.StatusCode == http.StatusUnauthorized && !bearerChallenge(resp.Header) {
+		message = "Unauthorized (check permissions and scopes)"
+	}
 	return &APIError{
 		Method:    method,
 		Path:      cleanPath,
 		Status:    resp.StatusCode,
 		RequestID: requestIDFromHeader(resp.Header),
-		Message:   http.StatusText(resp.StatusCode),
+		Message:   message,
 	}
 }
 

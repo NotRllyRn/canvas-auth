@@ -79,7 +79,7 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 			}
 
 			// Always report caller's initialPath in errors (never untrusted server Link paths).
-			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, initialPath, snap, "", nil, true, false)
+			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, initialPath, snap, "", nil, false)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -254,7 +254,7 @@ func resolveSafeNextLink(currentURL, baseU *url.URL, nextRaw string, allowInsecu
 // Entries specifying an anchor parameter are ignored, and only the first rel parameter per entry applies.
 func parseNextLink(headers []string) (nextURL string, found bool, err error) {
 	for _, h := range headers {
-		entries, parseErr := splitLinkHeader(h)
+		entries, parseErr := splitHeader(h, ',', true)
 		if parseErr != nil {
 			return "", false, parseErr
 		}
@@ -273,53 +273,35 @@ func parseNextLink(headers []string) (nextURL string, found bool, err error) {
 	return "", false, nil
 }
 
-func splitLinkHeader(h string) ([]string, error) {
+// splitHeader ignores separators inside quoted parameters and, for Link,
+// angle-bracketed URLs. Keep quoted strings intact for the caller.
+func splitHeader(h string, sep byte, link bool) ([]string, error) {
 	var parts []string
-	var cur strings.Builder
-	inAngles := false
-	inQuotes := false
-	escaped := false
-
+	start := 0
+	var end byte
 	for i := 0; i < len(h); i++ {
-		ch := h[i]
-		if inAngles {
-			if ch == '>' {
-				inAngles = false
+		switch {
+		case end == '"' && h[i] == '\\':
+			i++
+		case end != 0:
+			if h[i] == end {
+				end = 0
 			}
-			cur.WriteByte(ch)
-			continue
-		}
-		if inQuotes {
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				inQuotes = false
-			}
-			cur.WriteByte(ch)
-			continue
-		}
-		switch ch {
-		case '<':
-			inAngles = true
-			cur.WriteByte(ch)
-		case '"':
-			inQuotes = true
-			cur.WriteByte(ch)
-		case ',':
-			if s := strings.TrimSpace(cur.String()); s != "" {
+		case h[i] == '"':
+			end = '"'
+		case link && h[i] == '<':
+			end = '>'
+		case h[i] == sep:
+			if s := strings.TrimSpace(h[start:i]); s != "" {
 				parts = append(parts, s)
 			}
-			cur.Reset()
-		default:
-			cur.WriteByte(ch)
+			start = i + 1
 		}
 	}
-	if inAngles || inQuotes {
-		return nil, errors.New("canvasauth: unterminated Link header")
+	if end != 0 {
+		return nil, errors.New("canvasauth: unterminated header value")
 	}
-	if s := strings.TrimSpace(cur.String()); s != "" {
+	if s := strings.TrimSpace(h[start:]); s != "" {
 		parts = append(parts, s)
 	}
 	return parts, nil
@@ -340,7 +322,10 @@ func parseLinkEntry(entry string) (target string, rels []string, ok bool) {
 		return target, nil, true
 	}
 
-	params := splitSemicolonParams(rest)
+	params, err := splitHeader(rest, ';', false)
+	if err != nil {
+		return "", nil, false
+	}
 	seenRel := false
 	for _, p := range params {
 		k, v, hasEq := strings.Cut(p, "=")
@@ -367,42 +352,4 @@ func parseLinkEntry(entry string) (target string, rels []string, ok bool) {
 		rels = strings.Fields(v)
 	}
 	return target, rels, true
-}
-
-func splitSemicolonParams(s string) []string {
-	var out []string
-	var cur strings.Builder
-	inQuotes := false
-	escaped := false
-
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inQuotes {
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				inQuotes = false
-			}
-			cur.WriteByte(ch)
-			continue
-		}
-		switch ch {
-		case '"':
-			inQuotes = true
-			cur.WriteByte(ch)
-		case ';':
-			if p := strings.TrimSpace(cur.String()); p != "" {
-				out = append(out, p)
-			}
-			cur.Reset()
-		default:
-			cur.WriteByte(ch)
-		}
-	}
-	if p := strings.TrimSpace(cur.String()); p != "" {
-		out = append(out, p)
-	}
-	return out
 }

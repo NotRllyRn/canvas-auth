@@ -1,5 +1,28 @@
 # CI & Automation Guide
 
+## Check access
+
+With the current checkout installed, run `canvas-auth status --check` to make one live identity check. This is a diagnostic. A job can run its read directly without a separate check.
+
+```json
+{
+	"source": "env",
+	"verified": true,
+	"access_valid": true,
+	"expiry_known": false,
+	"has_refresh_token": true,
+	"refreshed": false,
+	"refresh_token_rotated": false
+}
+```
+
+- Use the exit code for CI. `0` means Canvas confirmed a user, `1` means API or runtime error, `2` means usage or configuration error and `3` means login required.
+- `expiry_known: false` means Canvas gave no usable expiry. A successful check can reuse the original token for days. Only `refreshed` proves an OAuth refresh during this invocation. A changed refresh token sets `refresh_token_rotated`. A static secret cannot save the replacement.
+- `access_valid` estimates local usability with the default 60-second early refresh margin. A live check can pass inside that margin. Use `verified` for live access. Plain `status` reads local metadata. `status --verify` includes identity. Both retain the legacy zero timestamp for unknown expiry.
+- Bodyless GET and HEAD requests retry once on a Canvas 401 Bearer challenge for a missing or invalid token. For a bare 401 or insufficient scope, check permissions, OAuth scopes and whether a proxy stripped the challenge. Writes and GraphQL requests are never replayed automatically.
+
+In Go, `TokenSourceConfig.Skew` controls the early refresh margin. `source.RefreshStats()` reports successful refreshes and rotation over that source's lifetime, including successful exchanges followed by a store error. A short-lived runner must still handle a store error.
+
 ## Platform limits
 
 - **Linux** supports local login and `FileStore`. For `download --out`, `download --dir` and `bundle --out`, the CLI holds open directory handles and uses `linkat` to publish a complete file without overwriting an existing entry.
@@ -123,7 +146,7 @@ The checksum checks for corruption. Anyone who can replace both release assets c
 
 ## Before scheduling a job
 
-Start with a manual run in a private test repository. Fetch a small resource the account can read and keep the response out of logs. Repeat in a fresh runner after the access token expires, then again after the next expiry to verify that refresh still works. Test uploads and submissions only in a sandbox course. Check the actual permissions, file sizes and rate limits for your job. The CLI does not automatically back off on throttling or replay failed writes.
+Start with a manual run in a private test repository. Fetch a small resource the account can read and keep the response out of logs. Repeat on fresh runners at your normal interval. With a known expiry, check after two separate expiry windows. With an unknown expiry, report continued access and wait for a natural refresh. Avoid forcing refresh on a shared grant. Test uploads and submissions only in a sandbox course. Check the actual permissions, file sizes and rate limits for your job. The CLI does not automatically back off on throttling or replay failed writes.
 
 ## Preparing a release
 
@@ -152,4 +175,3 @@ The draft includes Linux and macOS binaries for amd64 and arm64, a Windows amd64
 - **Access-token rotation**: Refreshing a Canvas grant invalidates the previous access token. Serialize concurrent CI jobs sharing one grant (as shown with `concurrency:` above), or issue separate grants per workflow.
 - **Per-process `EnvStore` memory**: `EnvStore` caches refreshed tokens only for the lifetime of a **single process** (not across separate CLI shell steps). For a single CLI command (as above) or a Go binary sharing one `RefreshingTokenSource`, `CANVAS_AUTH_BUNDLE` avoids redundant refreshes across calls within that process (note that an HTTP 401 after a proactive refresh can still trigger a retry refresh). If a single CI job must run multiple CLI commands, avoid chaining separate `EnvStore` refreshes (either consolidate into one Go program, or use a persistent `0600` `FileStore`).
 - **Rotating refresh tokens**: A static `CANVAS_AUTH_BUNDLE` secret works across runs as long as Canvas keeps the `refresh_token` valid across refreshes. If your institution invalidates old refresh tokens on every refresh, use a persistent writable `FileStore` (POSIX `0600` + `flock`) or update the secret after each run.
-- **Exit codes**: `0` ok, `1` runtime/API error, `2` usage/config error (including ambiguous `--store` + env vars), `3` login or reauthentication required.

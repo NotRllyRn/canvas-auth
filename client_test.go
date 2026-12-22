@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -141,6 +142,7 @@ func TestClientRetry401OnlyOnBodylessGETAndRejectsTenantSwap(t *testing.T) {
 		if r.URL.Path == "/api/v1/users/self" {
 			getAttempts.Add(1)
 			if r.Header.Get("Authorization") != "Bearer tok-fresh" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 				http.Error(w, `{"message":"invalid token"}`, http.StatusUnauthorized)
 				return
 			}
@@ -149,6 +151,7 @@ func TestClientRetry401OnlyOnBodylessGETAndRejectsTenantSwap(t *testing.T) {
 		}
 		if r.URL.Path == "/api/v1/courses/1/submit" {
 			postAttempts.Add(1)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 			http.Error(w, `{"message":"invalid token"}`, http.StatusUnauthorized)
 			return
 		}
@@ -182,6 +185,7 @@ func TestClientRetry401OnlyOnBodylessGETAndRejectsTenantSwap(t *testing.T) {
 		if r.Header.Get("Authorization") == "Bearer tenant-B-token" {
 			t.Errorf("leaked tenant B token to tenant A!")
 		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 		http.Error(w, `{}`, http.StatusUnauthorized)
 	}))
 	defer tenantASrv.Close()
@@ -452,4 +456,71 @@ func (s *swapOriginOnRefreshSource) Snapshot(context.Context) (AuthSnapshot, err
 }
 func (s *swapOriginOnRefreshSource) RefreshSnapshotAfter401(context.Context, string) (AuthSnapshot, error) {
 	return s.after, nil
+}
+
+func TestCanvas401WithoutChallengeDoesNotRefresh(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		path string
+		call func(*testing.T, *Client, string, string) error
+	}{
+		{"REST GET", "/api/v1/users/self", func(t *testing.T, client *Client, _, path string) error {
+			return client.GetJSON(t.Context(), path, nil, nil)
+		}},
+		{"Canvas download", "/files/1/download", func(t *testing.T, client *Client, origin, path string) error {
+			_, err := client.DownloadURL(t.Context(), origin+path, io.Discard)
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests, refreshes atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/login/oauth2/token":
+					refreshes.Add(1)
+					_, _ = io.WriteString(w, `{"access_token":"new-token","expires_in":3600}`)
+				case tt.path:
+					requests.Add(1)
+					http.Error(w, `{"errors":[{"message":"Insufficient scopes"}]}`, http.StatusUnauthorized)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			client := newTestClientForServer(t, srv, Session{UserID: 7})
+			err := tt.call(t, client, srv.URL, tt.path)
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
+				t.Errorf("want *APIError with HTTP 401, got %T: %v", err, err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Errorf("made %d resource requests, want 1", got)
+			}
+			if got := refreshes.Load(); got != 0 {
+				t.Errorf("made %d token refreshes, want 0", got)
+			}
+		})
+	}
+}
+
+func TestBearerChallenge(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   bool
+	}{
+		{`Bearer realm="canvas-lms"`, true},
+		{`Basic realm="one, two", bEaReR error="invalid_token"`, true},
+		{`Basic realm="one, Bearer two"`, false},
+		{`Bearer realm="one, two", error = "insufficient_scope"`, false},
+		{`Bearer error="insufficient_scope"`, false},
+		{`Bearer realm="unfinished`, false},
+	} {
+		h := make(http.Header)
+		h.Set("WWW-Authenticate", tc.header)
+		if bearerChallenge(h) != tc.want {
+			t.Errorf("unexpected challenge result for %s", tc.header)
+		}
+	}
 }

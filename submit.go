@@ -81,7 +81,7 @@ func (c *Client) submitAssignmentPinned(ctx context.Context, courseID, assignmen
 		return Submission{}, err
 	}
 
-	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, snap, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()), false, false)
+	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, snap, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()), false)
 	if err != nil {
 		return Submission{}, err
 	}

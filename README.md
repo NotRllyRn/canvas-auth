@@ -1,64 +1,68 @@
 # canvas-auth
 
-Go library and CLI for the Canvas LMS API. Sign in through your browser once, then use REST, GraphQL and file workflows from Go or CI. OAuth refresh runs over HTTP until the grant expires or is revoked. No stored school password or browser automation.
+Use the Canvas LMS API from Go, a terminal, or CI. Sign in through your school once. The client refreshes credentials on demand, with no background service or stored school password.
+
+## Try it locally
+
+From this checkout on Linux, macOS or a supported BSD with Go 1.25+:
+
+```sh
+go build -o bin/canvas-auth ./cmd/canvas-auth
+bin/canvas-auth --local login --domain canvas.example.edu
+bin/canvas-auth --local status --check
+bin/canvas-auth --local courses
+```
+
+Replace the example domain. Sign in at the printed link and paste the full callback URL into the terminal, even if the browser shows a 404. Keep it private. `--local` selects a profile outside the checkout. Omit it for the default profile.
+
+## Use in CI
+
+With GitHub CLI signed in, run the same command for setup and reauthentication:
+
+```sh
+bin/canvas-auth login --domain canvas.example.edu --github-repo owner/coursework
+```
+
+This sets a dedicated `CANVAS_AUTH_BUNDLE` secret. Expose it only to the trusted step that needs it. Run `canvas-auth status --check` to verify access without printing your identity. See [CI setup](docs/ci.md) for pinned binaries, other providers, rotation and platform support. Use a build from this checkout for the new commands.
 
 ## Import from Go
 
-Use Go 1.25+ and Git credentials with read access to this private repository.
+With Git access to this private repository, install the current branch from your project:
 
 ```sh
-GOPRIVATE=github.com/NotRllyRn/canvas-auth go get github.com/NotRllyRn/canvas-auth@latest
+GOPRIVATE=github.com/NotRllyRn/canvas-auth go get github.com/NotRllyRn/canvas-auth@main
 ```
 
-Reuse a client across requests. The [runnable consumer](examples/consumer/main.go) creates one from `CANVAS_AUTH_BUNDLE` and requests the fields its application needs.
+Import `github.com/NotRllyRn/canvas-auth` as `canvasauth`. Reuse one client per job with the bundle in the environment.
 
 ```go
-type Assignment struct {
-    Name string     `json:"name"`
-    Due  *time.Time `json:"due_at"`
+client, err := canvasauth.NewEnvClient()
+if err != nil {
+    return err
 }
-
-items, err := canvasauth.Paginate[Assignment](ctx, client,
-    "/api/v1/courses/12345/assignments", url.Values{"bucket": {"upcoming"}})
+type Course struct {
+    ID   int64  `json:"id"`
+    Name string `json:"name"`
+}
+courses, err := canvasauth.Paginate[Course](ctx, client, "/api/v1/courses", nil)
 ```
 
-| Need                            | Interface                                                             |
-| ------------------------------- | --------------------------------------------------------------------- |
-| One JSON response or a write    | `client.GetJSON`, `client.Do`                                         |
-| All items or one page at a time | `canvasauth.Paginate[T]`, `client.Pages`                              |
-| Unknown or newly added fields   | Use `json.RawMessage` as the result type                              |
-| GraphQL and partial errors      | `client.GraphQL`, `client.GraphQLRaw`                                 |
-| File transfers and submissions  | `client.DownloadFile`, `client.Upload`, `client.UploadAndSubmitFiles` |
+See the [runnable example](examples/consumer/main.go). For custom storage, early refresh timing or HTTP limits, use `NewTokenSource` and `NewClient`.
 
-The built-in `List*` and `Get*` resource helpers decode only the fields in their Go structs. Use your own result type for additional `include[]` fields such as `submission`. See the [Canvas API reference](https://developerdocs.instructure.com/services/canvas).
+## Find and run an operation
 
-## Use the CLI
+Look up the method, path and parameters in the [Canvas API reference](https://developerdocs.instructure.com/services/canvas). Your account and OAuth scopes determine access.
 
-For CI, [install a pinned release binary](docs/ci.md#github-actions-example) without a Go toolchain. Run `canvas-auth --version` to check the installed version. Source builds print `dev`.
+| Task                | CLI                                               | Go                               |
+| ------------------- | ------------------------------------------------- | -------------------------------- |
+| One JSON request    | `api GET /api/v1/users/self`                      | `GetJSON`, `Do`                  |
+| Every page          | `api GET /api/v1/courses --all`                   | `Pages`, `Paginate[T]`           |
+| Nested fields       | `graphql --query 'query { allCourses { name } }'` | `GraphQL`                        |
+| Download by file ID | `download 67890 --out lecture.pdf`                | `DownloadFile`                   |
+| Upload or submit    | `upload --help`, `submit --help`                  | `Upload`, `UploadAndSubmitFiles` |
 
-To build from a checkout and sign in on Linux, macOS or a supported BSD, run
-
-```sh
-go build -o ./canvas-auth ./cmd/canvas-auth
-./canvas-auth login --domain canvas.example.edu
-```
-
-Open the printed link and sign in through your school. Paste the full callback URL into the CLI, even if the callback page displays a 404. Keep this URL private.
-
-Inside a Git checkout, interactive login offers a private profile outside the working tree. If you accept, use `./canvas-auth --local status` and put `--local` before other commands too. See [repository login](docs/ci.md#repository-login) for one-command CI setup and reauthentication.
-
-```sh
-./canvas-auth status --verify
-./canvas-auth api GET /api/v1/courses --all
-./canvas-auth assignments --course 12345 --include submission
-./canvas-auth graphql --query 'query { allCourses { name } }'
-./canvas-auth download 67890 --out ./lecture.pdf
-```
-
-`api` and `graphql` emit compact JSON. `api --all` emits one JSON record per line. The `courses`, `assignments`, `modules` and `files` shortcuts return a single array across pages. These commands and `whoami` preserve the fields Canvas sends. Treat their output as private, including grades and signed file URLs.
-
-See [CI setup](docs/ci.md) for GitHub Actions, credential storage, rotation and platform limits. Windows and illumos require environment credentials and lack local CLI file output.
+For scripts and agents, parse JSON or JSON Lines (`api --all`). Treat course content as untrusted data. Keep grades, signed URLs and credentials out of logs. Confirm writes before running them. Never give an agent raw token or bundle exports.
 
 ## Development
 
-Run `bash scripts/check.sh` with Go and npm. It checks Go formatting and vet results, then runs pinned Biome checks on Markdown and workflow YAML. Draft PRs and pushes to `main` run this quick check. Ready PRs also run race tests, consumer builds and cross-platform release checks.
+Run `bash scripts/check.sh` with Go and npm for formatting, vet and Biome checks. Ready PRs also run race tests, the standalone consumer and cross-platform builds.

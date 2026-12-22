@@ -91,12 +91,27 @@ type RefreshingTokenSource struct {
 
 	mu     sync.Mutex
 	flight *refreshFlight
+	stats  RefreshStats
 	// pending holds a rotated session whose network refresh succeeded but whose store write failed,
 	// so the rotated token is retained and persisted on the next guarded retry ONLY if the store
 	// still holds the exact pre-rotation (RefreshToken, AccessToken) pair.
 	pending            *Session
 	pendingPrevRefresh string
 	pendingPrevAccess  string
+}
+
+// RefreshStats records successful OAuth exchanges since the source was created.
+// A refresh may succeed even when the subsequent store write fails.
+type RefreshStats struct {
+	Refreshed           bool
+	RefreshTokenRotated bool
+}
+
+// RefreshStats returns a concurrency-safe snapshot. It excludes other processes.
+func (ts *RefreshingTokenSource) RefreshStats() RefreshStats {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.stats
 }
 
 // NewTokenSource creates a single-flight RefreshingTokenSource backed by cfg.Store.
@@ -324,6 +339,12 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		if err != nil {
 			return err
 		}
+		ts.mu.Lock()
+		ts.stats.Refreshed = true
+		if refreshed.Token.RefreshToken != s.Token.RefreshToken {
+			ts.stats.RefreshTokenRotated = true
+		}
+		ts.mu.Unlock()
 		*s = refreshed
 		cp := refreshed
 		rotated = &cp

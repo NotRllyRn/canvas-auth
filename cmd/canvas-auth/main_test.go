@@ -55,7 +55,8 @@ func TestSplitRawPathValidation(t *testing.T) {
 func TestCLIEnvStoreEndToEnd(t *testing.T) {
 	t.Parallel()
 
-	var badPaginatedJSON atomic.Bool
+	var badPaginatedJSON, rotate, emptyUser atomic.Bool
+	var refreshes atomic.Int32
 	var lastGraphQLBody atomic.Value
 	// Deep JSON should not expand quadratically when printed.
 	deepJSON := strings.Repeat("[", 128) + "0" + strings.Repeat("]", 128)
@@ -100,6 +101,19 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 
 	var canvasSrv *httptest.Server
 	canvasSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/users/self" && emptyUser.Load() {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.URL.Path == "/login/oauth2/token" {
+			refreshes.Add(1)
+			if rotate.Load() {
+				io.WriteString(w, `{"access_token":"SECRET_ACCESS_TOK","refresh_token":"SECRET_NEW"}`)
+			} else {
+				io.WriteString(w, `{"access_token":"SECRET_ACCESS_TOK"}`)
+			}
+			return
+		}
 		for _, resource := range resources {
 			if r.URL.Path != resource.path {
 				continue
@@ -288,6 +302,45 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 	if !strings.Contains(out.String(), `"verified": true`) || strings.Contains(out.String(), "SECRET_") {
 		t.Fatalf("unexpected status output: %s", out.String())
 	}
+
+	emptyUser.Store(true)
+	a, out, _ = makeApp(nil)
+	if code := a.run(t.Context(), []string{"status", "--check"}); code != exitRuntime || out.Len() != 0 {
+		t.Fatal("empty response was accepted as a verified user")
+	}
+	emptyUser.Store(false)
+
+	// Unknown expiry is valid. A successful refresh can return the same access
+	// token with no expiry, so neither value can tell us if refresh occurred.
+	t.Run("CI check", func(t *testing.T) {
+		defer func() { env["CANVAS_AUTH_BUNDLE"] = bundle }()
+		session, err := canvasauth.DecodeBundle(bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ expired, rotate bool }{{}, {true, false}, {true, true}} {
+			rotate.Store(tc.rotate)
+			refreshes.Store(0)
+			session.Token.Expiry = time.Time{}
+			if tc.expired {
+				session.Token.Expiry = time.Now().Add(-time.Hour)
+			}
+			env["CANVAS_AUTH_BUNDLE"], err = canvasauth.EncodeBundle(session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, out, stderr := makeApp(nil)
+			if code := a.run(t.Context(), []string{"status", "--check"}); code != exitOK || stderr.Len() != 0 {
+				t.Fatalf("check exit %d: %s", code, stderr)
+			}
+			want := map[string]any{"verified": true, "source": "env", "expiry_known": false, "access_valid": true,
+				"has_refresh_token": true, "refreshed": tc.expired, "refresh_token_rotated": tc.rotate}
+			var got map[string]any
+			if json.Unmarshal(out.Bytes(), &got) != nil || !reflect.DeepEqual(got, want) || (refreshes.Load() == 1) != tc.expired || refreshes.Load() > 1 {
+				t.Fatalf("unexpected diagnostics or refresh count for %+v", tc)
+			}
+		}
+	})
 
 	// api --all compacts NDJSON across pages and fails on malformed JSON.
 	a, out, errBuf = makeApp(strings.NewReader(""))

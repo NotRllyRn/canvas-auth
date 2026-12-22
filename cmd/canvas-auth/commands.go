@@ -237,19 +237,21 @@ func (a *app) cmdLogin(ctx context.Context, g globalOpts, args []string) error {
 	}
 
 	return a.writeJSON(map[string]any{
-		"status":    "ok",
-		"store":     storePath,
-		"base_url":  sess.BaseURL,
-		"user_id":   sess.UserID,
-		"user_name": sess.UserName,
-		"expiry":    sess.Token.Expiry,
+		"status":       "ok",
+		"store":        storePath,
+		"base_url":     sess.BaseURL,
+		"user_id":      sess.UserID,
+		"user_name":    sess.UserName,
+		"expiry":       sess.Token.Expiry,
+		"expiry_known": !sess.Token.Expiry.IsZero(),
 	})
 }
 
 func (a *app) cmdStatus(ctx context.Context, g globalOpts, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
-	var verify bool
+	var verify, check bool
+	fs.BoolVar(&check, "check", false, "verify live and print CI diagnostics without identity or origin")
 	fs.BoolVar(&verify, "verify", false, "verify credentials live against /api/v1/users/self")
 	pos, _, err := parseSubcommandFlags(fs, args)
 	if err != nil {
@@ -259,40 +261,41 @@ func (a *app) cmdStatus(ctx context.Context, g globalOpts, args []string) error 
 		return usageError{msg: "status takes no positional arguments"}
 	}
 
-	client, _, store, source, _, err := a.openClient(g)
+	client, ts, store, source, _, err := a.openClient(g)
 	if err != nil {
 		return err
+	}
+	out := map[string]any{"source": source}
+	var user canvasauth.User
+	if verify || check {
+		user, err = client.WhoAmI(ctx)
+		if err != nil {
+			return err
+		}
+		if user.ID <= 0 {
+			return errors.New("Canvas verification returned no user ID")
+		}
+		stats := ts.RefreshStats()
+		out["verified"] = true
+		out["refreshed"] = stats.Refreshed
+		out["refresh_token_rotated"] = stats.RefreshTokenRotated
 	}
 	sess, err := store.Load(ctx)
 	if err != nil {
 		return err
 	}
-
-	var verifiedUser *canvasauth.User
-	if verify {
-		u, err := client.WhoAmI(ctx)
-		if err != nil {
-			return err
-		}
-		verifiedUser = &u
-		if refreshed, reloadErr := store.Load(ctx); reloadErr == nil {
-			sess = refreshed
-		}
+	out["expiry_known"] = !sess.Token.Expiry.IsZero()
+	out["access_valid"] = sess.Token.Valid(time.Now(), 60*time.Second)
+	out["has_refresh_token"] = sess.Token.RefreshToken != ""
+	if !check || !sess.Token.Expiry.IsZero() {
+		out["expiry"] = sess.Token.Expiry
 	}
-
-	out := map[string]any{
-		"source":            source,
-		"base_url":          sess.BaseURL,
-		"user_id":           sess.UserID,
-		"user_name":         sess.UserName,
-		"expiry":            sess.Token.Expiry,
-		"access_valid":      sess.Token.Valid(time.Now(), 60*time.Second),
-		"has_refresh_token": sess.Token.RefreshToken != "",
-	}
-	if verifiedUser != nil {
-		out["verified"] = true
-		out["user_id"] = verifiedUser.ID
-		out["user_name"] = verifiedUser.Name
+	if !check {
+		if !verify {
+			user.ID, user.Name = sess.UserID, sess.UserName
+		}
+		out["base_url"] = sess.BaseURL
+		out["user_id"], out["user_name"] = user.ID, user.Name
 	}
 	return a.writeJSON(out)
 }
