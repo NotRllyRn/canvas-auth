@@ -197,34 +197,15 @@ func (c *Client) doCanvasURL(
 	body io.Reader,
 	returnNon2xx bool,
 ) (*http.Response, error) {
-	reqBody := body
-	var contentLen int64 = -1
-	if body != nil {
-		// Prevent http.NewRequestWithContext from auto-attaching GetBody on *bytes.Reader /
-		// *strings.Reader, which Go's HTTP/2 transport uses to replay POSTs on peer errors.
-		switch v := body.(type) {
-		case *bytes.Reader:
-			contentLen = int64(v.Len())
-		case *strings.Reader:
-			contentLen = int64(v.Len())
-		case *bytes.Buffer:
-			contentLen = int64(v.Len())
-		}
-		if rc, ok := body.(io.ReadCloser); ok {
-			reqBody = nonReplayableReadCloser{rc: rc}
-		} else {
-			reqBody = nonReplayableReader{r: body}
-		}
-	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
 		return nil, fmt.Errorf("canvasauth: build request: %w", sanitizeTransportErr(err))
 	}
-	if body != nil {
-		req.GetBody = nil
-		if contentLen >= 0 {
-			req.ContentLength = contentLen
-		}
+	// Keep net/http's inferred length and closer but prevent transport replay
+	// of a supplied body, even if net/http canonicalized it to NoBody.
+	req.GetBody = nil
+	if req.Body == http.NoBody {
+		req.Body = emptyNonReplayableBody{}
 	}
 	req.Header.Set("Accept", "application/json")
 	if contentType != "" {
@@ -307,7 +288,7 @@ func bearerChallenge(header http.Header) bool {
 	if err != nil {
 		return false
 	}
-	bearer := false
+	var bearer, found bool
 	for _, part := range parts {
 		// A challenge starts with a scheme. Later comma-separated
 		// parameters (name=value) belong to the preceding scheme.
@@ -317,17 +298,18 @@ func bearerChallenge(header http.Header) bool {
 			return false
 		}
 		if !param || len(fields) > 1 {
-			if bearer {
-				return true
-			}
 			bearer = strings.EqualFold(fields[0], "Bearer")
+			found = found || bearer
 		}
 		if bearer && strings.EqualFold(fields[len(fields)-1], "error") {
 			value = strings.TrimSpace(value)
-			return value == "invalid_token" || value == `"invalid_token"`
+			// Explicit denial wins even when multiple challenges disagree.
+			if value != "invalid_token" && value != `"invalid_token"` {
+				return false
+			}
 		}
 	}
-	return bearer
+	return found
 }
 
 // Do executes an authenticated JSON or form-encoded request and optionally decodes the JSON response into dst.
@@ -512,19 +494,3 @@ func cloneQuery(q url.Values) url.Values {
 }
 
 func formatInt64(v int64) string { return strconv.FormatInt(v, 10) }
-
-// nonReplayableReader hides *bytes.Reader / *strings.Reader concrete types from
-// http.NewRequestWithContext so Go's HTTP/2 transport cannot auto-replay mutating POSTs.
-type nonReplayableReader struct {
-	r io.Reader
-}
-
-func (n nonReplayableReader) Read(p []byte) (int, error) { return n.r.Read(p) }
-
-// nonReplayableReadCloser preserves io.Closer when callers pass an io.ReadCloser to DoRaw.
-type nonReplayableReadCloser struct {
-	rc io.ReadCloser
-}
-
-func (n nonReplayableReadCloser) Read(p []byte) (int, error) { return n.rc.Read(p) }
-func (n nonReplayableReadCloser) Close() error               { return n.rc.Close() }

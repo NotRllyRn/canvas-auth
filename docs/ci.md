@@ -19,7 +19,7 @@ With the current checkout installed, run `canvas-auth status --check` to make on
 - Use the exit code for CI. `0` means Canvas confirmed a user, `1` means API or runtime error, `2` means usage or configuration error and `3` means login required.
 - `expiry_known: false` means Canvas gave no usable expiry. A successful check can reuse the original token for days. Only `refreshed` proves an OAuth refresh during this invocation. A changed refresh token sets `refresh_token_rotated`. A static secret cannot save the replacement.
 - `access_valid` estimates local usability with the default 60-second early refresh margin. A live check can pass inside that margin. Use `verified` for live access. Plain `status` reads local metadata. `status --verify` includes identity. Both retain the legacy zero timestamp for unknown expiry.
-- Bodyless GET and HEAD requests retry once on a Canvas 401 Bearer challenge for a missing or invalid token. For a bare 401 or insufficient scope, check permissions, OAuth scopes and whether a proxy stripped the challenge. Writes and GraphQL requests are never replayed automatically.
+- Bodyless GET and HEAD requests retry once on a Canvas 401 Bearer challenge for a missing or invalid token. For a bare 401 or insufficient scope, check permissions, OAuth scopes and whether a proxy stripped the challenge. A 401 never triggers a retry of a write or GraphQL request.
 
 In Go, `TokenSourceConfig.Skew` controls the early refresh margin. `source.RefreshStats()` reports successful refreshes and rotation over that source's lifetime, including successful exchanges followed by a store error. A short-lived runner must still handle a store error.
 

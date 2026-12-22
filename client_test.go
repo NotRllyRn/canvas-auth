@@ -516,6 +516,8 @@ func TestBearerChallenge(t *testing.T) {
 		{`Bearer realm="one, two", error = "insufficient_scope"`, false},
 		{`Bearer error="insufficient_scope"`, false},
 		{`Bearer realm="unfinished`, false},
+		{`Bearer error="invalid_token", Bearer error="insufficient_scope"`, false},
+		{`Bearer error="insufficient_scope", Bearer error="invalid_token"`, false},
 	} {
 		h := make(http.Header)
 		h.Set("WWW-Authenticate", tc.header)

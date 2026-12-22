@@ -693,11 +693,14 @@ func TestCLIFileStoreAndLocalFilesEndToEnd(t *testing.T) {
 		t.Fatalf("seed expired store: %v", err)
 	}
 	beforeExchanges = tokenExchanges.Load()
-	for _, sub := range [][]string{{"token", "--unsafe-stdout"}, {"whoami"}, {"courses"}} {
+	for _, sub := range [][]string{{"token", "--unsafe-stdout"}, {"whoami"}, {"courses"}, {"status", "--check"}} {
 		args := append([]string{"--store", expiredStorePath, "--base-url", "https://wrong.example.edu"}, sub...)
-		a, _, _ = makeApp(strings.NewReader(""))
+		a, _, errBuf = makeApp(strings.NewReader(""))
 		if code := a.run(context.Background(), args); code != exitRuntime {
 			t.Fatalf("expired mismatched --base-url %v exit=%d, want %d", sub, code, exitRuntime)
+		}
+		if strings.Contains(errBuf.String(), canvasSrv.URL) || strings.Contains(errBuf.String(), "wrong.example.edu") {
+			t.Fatalf("origin mismatch exposed an origin on %v", sub)
 		}
 	}
 	if tokenExchanges.Load() != beforeExchanges {

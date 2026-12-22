@@ -267,7 +267,7 @@ func verifyPinnedOrigin(pinned, actual string) error {
 		return fmt.Errorf("session origin is invalid: %w", err)
 	}
 	if normActual != pinned {
-		return fmt.Errorf("session origin %q does not match pinned --base-url %q", normActual, pinned)
+		return errors.New("session origin does not match pinned --base-url")
 	}
 	return nil
 }
