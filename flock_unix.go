@@ -18,7 +18,7 @@ type fileLock struct {
 }
 
 func acquireFileLock(ctx context.Context, lockPath string) (*fileLock, error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := openPrivateFile(lockPath, os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, err
 	}
@@ -67,29 +67,33 @@ func syncDir(dir string) error {
 }
 
 func openPrivateRegularFile(path string) (*os.File, error) {
+	return openPrivateFile(path, os.O_RDONLY)
+}
+
+func openPrivateFile(path string, flags int) (*os.File, error) {
 	// O_NONBLOCK prevents blocking indefinitely if path is a FIFO/named pipe before f.Stat().
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if flags&os.O_CREATE == 0 && errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotLoggedIn
 		}
 		if errors.Is(err, syscall.ELOOP) {
-			return nil, errors.New("canvasauth: credentials path must be a regular file")
+			return nil, errors.New("canvasauth: expected a regular file without symlinks")
 		}
-		return nil, fmt.Errorf("canvasauth: open credentials: %w", err)
+		return nil, fmt.Errorf("canvasauth: open private file: %w", err)
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("canvasauth: stat credentials: %w", err)
+		return nil, fmt.Errorf("canvasauth: stat private file: %w", err)
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, errors.New("canvasauth: credentials path must be a regular file")
+		return nil, errors.New("canvasauth: expected a regular file without symlinks")
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		_ = f.Close()
-		return nil, fmt.Errorf("canvasauth: credentials file permissions %04o are too permissive (require 0600)", perm)
+		return nil, fmt.Errorf("canvasauth: private file permissions %04o are too permissive (require 0600)", perm)
 	}
 	return f, nil
 }

@@ -1,0 +1,7 @@
+{
+  "name": "canvas-auth-lint",
+  "private": true,
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
+  }
+}

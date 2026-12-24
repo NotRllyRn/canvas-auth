@@ -285,12 +285,9 @@ func (c *Client) DownloadFile(ctx context.Context, fileID int64, dst io.Writer) 
 		targetURL = fmt.Sprintf("%s/files/%d/download?download_frd=1", snap.BaseURL, fileID)
 	}
 
-	meta, err := c.downloadURLPinned(ctx, targetURL, dst, &snap)
+	meta, err := c.downloadURLPinned(ctx, targetURL, dst, &snap, f.ExplicitSize)
 	if err != nil {
 		return meta, err
-	}
-	if f.ExplicitSize != nil && *f.ExplicitSize >= 0 && meta.BytesWritten != *f.ExplicitSize {
-		return meta, fmt.Errorf("canvasauth: incomplete download: wrote %d bytes, expected %d", meta.BytesWritten, *f.ExplicitSize)
 	}
 	meta.FileID = f.ID
 	if f.DisplayName != "" {
@@ -339,10 +336,10 @@ func (c *Client) getFileMetaPinned(ctx context.Context, fileID int64, pinned *Au
 // and once a hop leaves the Canvas origin onto external storage, Canvas credentials are never
 // attached on that hop or any subsequent hop.
 func (c *Client) DownloadURL(ctx context.Context, rawURL string, dst io.Writer) (DownloadMeta, error) {
-	return c.downloadURLPinned(ctx, rawURL, dst, nil)
+	return c.downloadURLPinned(ctx, rawURL, dst, nil, nil)
 }
 
-func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Writer, pinned *AuthSnapshot) (DownloadMeta, error) {
+func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Writer, pinned *AuthSnapshot, size *int64) (DownloadMeta, error) {
 	if dst == nil {
 		return DownloadMeta{}, errors.New("canvasauth: destination writer is required")
 	}
@@ -436,11 +433,26 @@ func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Wr
 		}
 
 		expectedLen := resp.ContentLength
-		n, copyErr := io.Copy(dst, resp.Body)
+		if size != nil && *size >= 0 {
+			if expectedLen >= 0 && expectedLen != *size {
+				_ = resp.Body.Close()
+				return DownloadMeta{}, errors.New("canvasauth: download length differs from Canvas metadata")
+			}
+			expectedLen = *size
+		}
+		var body io.Reader = resp.Body
+		if expectedLen >= 0 {
+			// Probe past the declared size without sending excess bytes to dst.
+			body = &exactSizeReader{r: resp.Body, want: expectedLen}
+		}
+		n, copyErr := io.Copy(dst, body)
 		closeErr := resp.Body.Close()
 		meta := DownloadMeta{
 			ContentType:  resp.Header.Get("Content-Type"),
 			BytesWritten: n,
+		}
+		if errors.Is(copyErr, errSizeExceeded) {
+			return meta, errSizeExceeded
 		}
 		if copyErr != nil {
 			return meta, fmt.Errorf("canvasauth: stream download failed: %w", sanitizeTransportErr(copyErr))
@@ -974,7 +986,9 @@ func randomBoundary() (string, error) {
 	return "canvasauth-" + hex.EncodeToString(b[:]), nil
 }
 
-// exactSizeReader ensures the upload stream yields exactly want bytes followed by real EOF.
+var errSizeExceeded = errors.New("canvasauth: transfer exceeded declared size")
+
+// exactSizeReader ensures the stream yields exactly want bytes followed by real EOF.
 // All shared state is lock-free atomic so Upload never blocks waiting on a stalled caller Read after cancel.
 type exactSizeReader struct {
 	r      io.Reader
@@ -997,9 +1011,8 @@ func (e *exactSizeReader) Read(p []byte) (int, error) {
 		for range maxZeroLengthReads {
 			n, err := e.r.Read(extra[:])
 			if n > 0 {
-				ex := errors.New("canvasauth: upload body exceeded declared Size")
-				e.storeErr(ex)
-				return 0, ex
+				e.storeErr(errSizeExceeded)
+				return 0, errSizeExceeded
 			}
 			if errors.Is(err, io.EOF) {
 				e.sawEOF.Store(true)
@@ -1010,7 +1023,7 @@ func (e *exactSizeReader) Read(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		ex := errors.New("canvasauth: upload reader returned repeated empty reads without EOF")
+		ex := errors.New("canvasauth: transfer reader returned repeated empty reads without EOF")
 		e.storeErr(ex)
 		return 0, ex
 	}
