@@ -132,6 +132,22 @@ func TestClientWhilePrefixFixedErrorsAndTypedReads(t *testing.T) {
 	}
 }
 
+func TestRequestErrorsOmitPrivatePath(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	c := newTestClientForServer(t, srv, Session{})
+	const path = "/api/v1/private-marker%0A"
+	for _, closed := range []bool{false, true} {
+		if closed {
+			srv.Close()
+		}
+		err := c.GetJSON(t.Context(), path, nil, nil)
+		if err == nil || strings.Contains(err.Error(), "private-marker") || strings.Contains(fmt.Sprintf("%#v", err), "private-marker") {
+			t.Errorf("expected sanitized request failure, closed=%t", closed)
+		}
+	}
+}
+
 func TestClientRetry401OnlyOnBodylessGETAndRejectsTenantSwap(t *testing.T) {
 	t.Parallel()
 
@@ -423,7 +439,7 @@ func TestGraphQLSuccessHTTP400EnvelopeAndJoinedPartialDecode(t *testing.T) {
 	if !errors.As(err, &gqlErr) {
 		t.Fatalf("expected *GraphQLError, got %v", err)
 	}
-	if strings.Contains(err.Error(), "SECRET_GQL_MSG") {
+	if strings.Contains(err.Error(), "SECRET_GQL_MSG") || strings.Contains(fmt.Sprintf("%#v", gqlErr), "SECRET_GQL_MSG") {
 		t.Fatalf("GraphQLError.Error() echoed raw message: %v", err)
 	}
 	if gqlErr.RequestID != "gql-req-1" || out.Course.Name != "CS 146" || len(gqlErr.Errors) != 1 || gqlErr.Errors[0].Message != "SECRET_GQL_MSG" {

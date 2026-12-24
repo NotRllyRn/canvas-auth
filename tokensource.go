@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -29,10 +30,10 @@ type AuthSnapshot struct {
 }
 
 // String redacts the bearer token.
-func (s AuthSnapshot) String() string {
-	return fmt.Sprintf("AuthSnapshot{base_url=%q, client_id=%q, user_id=%d, access_token=%s}",
-		s.BaseURL, s.ClientID, s.UserID, redactPresence(s.AccessToken))
-}
+func (s AuthSnapshot) String() string { return "AuthSnapshot{<redacted>}" }
+
+// LogValue keeps structured loggers from serializing credential fields.
+func (s AuthSnapshot) LogValue() slog.Value { return slog.StringValue(s.String()) }
 
 func (s Session) authSnapshot() AuthSnapshot {
 	return AuthSnapshot{
@@ -42,6 +43,23 @@ func (s Session) authSnapshot() AuthSnapshot {
 		GrantID:     sessionGrantID(s),
 		AccessToken: s.Token.AccessToken,
 	}
+}
+
+// SameAccount reports whether two HTTPS sessions have the same origin, client
+// and account. When user IDs are missing, it requires grant continuity or
+// an unchanged access-only token. It does not check validity with Canvas.
+func (s Session) SameAccount(other Session) bool {
+	var err error
+	s.BaseURL, err = NormalizeHTTPSOrigin(s.BaseURL)
+	if err != nil || s.UserID < 0 {
+		return false
+	}
+	other.BaseURL, err = NormalizeHTTPSOrigin(other.BaseURL)
+	if err != nil {
+		return false
+	}
+	next := other.authSnapshot()
+	return next.continueSession(s.authSnapshot(), true)
 }
 
 func sessionGrantID(s Session) string {
@@ -358,6 +376,12 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 // Transport returns an http.RoundTripper that attaches Authorization: Bearer <token>
 // ONLY to requests targeting the exact Canvas BaseURL origin from the same session snapshot.
 // Requests to any other origin have Authorization and Cookie headers stripped case-insensitively.
+// Check response status. For 301, 302, 303, 307 and 308 the transport removes
+// Location to prevent automatic follow-ups and signed URL disclosure in errors.
+// It also refuses incoming redirect follow-ups from other transports.
+// With mixed transports, net/http can include the other transport's target
+// URL in an error. Do not log raw URL errors.
+// Use Client.DownloadFile for Canvas downloads that redirect to storage.
 func (ts *RefreshingTokenSource) Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -377,6 +401,11 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		closeReqBody(req)
 		return nil, errors.New("canvasauth: nil request or URL")
+	}
+
+	if req.Response != nil {
+		closeReqBody(req)
+		return nil, errors.New("canvasauth: refusing redirected request")
 	}
 
 	// Atomically obtain (origin, accessToken) from one session snapshot so tenant replacement
@@ -399,18 +428,24 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	if !sameOriginURL(clone.URL, baseU) {
 		stripHeaderCaseInsensitive(clone.Header, "Authorization", "Cookie")
-		return t.base.RoundTrip(clone)
+	} else {
+		// Reject conflicting Host authority before attaching credentials.
+		if clone.Host != "" && (!isASCIIHost(clone.Host) || normalizeHostPort(asciiLower(clone.URL.Scheme), clone.Host) != normalizeHostPort(asciiLower(clone.URL.Scheme), clone.URL.Host)) {
+			closeReqBody(req)
+			return nil, errors.New("canvasauth: request Host header conflicts with URL authority")
+		}
+		stripHeaderCaseInsensitive(clone.Header, "Authorization")
+		clone.Header.Set("Authorization", "Bearer "+snap.AccessToken)
 	}
-
-	// Reject non-ASCII or conflicting Host header authority before attaching credentials.
-	if clone.Host != "" && (!isASCIIHost(clone.Host) || normalizeHostPort(asciiLower(clone.URL.Scheme), clone.Host) != normalizeHostPort(asciiLower(clone.URL.Scheme), clone.URL.Host)) {
-		closeReqBody(req)
-		return nil, errors.New("canvasauth: request Host header conflicts with URL authority")
+	resp, err := t.base.RoundTrip(clone)
+	if err == nil {
+		switch resp.StatusCode {
+		case 301, 302, 303, 307, 308:
+			// Stop redirects before net/http parses the target or replays a body.
+			stripHeaderCaseInsensitive(resp.Header, "Location")
+		}
 	}
-
-	stripHeaderCaseInsensitive(clone.Header, "Authorization")
-	clone.Header.Set("Authorization", "Bearer "+snap.AccessToken)
-	return t.base.RoundTrip(clone)
+	return resp, err
 }
 
 func stripHeaderCaseInsensitive(h http.Header, names ...string) {

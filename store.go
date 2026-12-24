@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +78,17 @@ func DecodeBundle(bundle string) (Session, error) {
 		return Session{}, ErrNotLoggedIn
 	}
 	return env.Session, nil
+}
+
+// IsCredentialBundle recognizes whole credential files and encoded bundles
+// containing secrets, up to 2 MiB. It does not scan for embedded tokens.
+func IsCredentialBundle(value string) bool {
+	s := strings.TrimSpace(value)
+	if len(s) == 0 || len(s) > 2*maxCredentialsFileSize || (s[0] != '{' && s[0] != 'e') {
+		return false
+	}
+	session, err := DecodeBundle(s)
+	return err == nil && (session.ClientSecret != "" || session.Token.AccessToken != "" || session.Token.RefreshToken != "")
 }
 
 // ctxLock is a cancelable single-holder in-process lock so waiters respect context deadlines.
@@ -304,7 +316,10 @@ func NewFileStore(path string) *FileStore {
 }
 
 // String formats FileStore without exposing credential contents.
-func (f *FileStore) String() string { return fmt.Sprintf("FileStore{path=%q}", f.Path) }
+func (f *FileStore) String() string { return "FileStore{<redacted>}" }
+
+// LogValue prevents structured logging of misconfigured credential paths.
+func (f *FileStore) LogValue() slog.Value { return slog.StringValue(f.String()) }
 
 // GoString formats FileStore without exposing credential contents for %#v formatting.
 func (f *FileStore) GoString() string { return f.String() }
@@ -313,9 +328,21 @@ func (f *FileStore) lockPath() string {
 	return f.Path + ".lock"
 }
 
-func (f *FileStore) Load(ctx context.Context) (Session, error) {
+// Reject misplaced bundles before the OS can echo them in a path error or
+// create a lock file named after a secret.
+func (f *FileStore) validatePath() error {
+	if IsCredentialBundle(f.Path) {
+		return errors.New("canvasauth: expected a file path, received a credential bundle")
+	}
 	if !fileStoreSupported {
-		return Session{}, ErrUnsupportedPlatform
+		return ErrUnsupportedPlatform
+	}
+	return nil
+}
+
+func (f *FileStore) Load(ctx context.Context) (Session, error) {
+	if err := f.validatePath(); err != nil {
+		return Session{}, err
 	}
 	if err := f.lock.Lock(ctx); err != nil {
 		return Session{}, err
@@ -328,8 +355,8 @@ func (f *FileStore) Load(ctx context.Context) (Session, error) {
 // loads the latest session from disk, invokes fn, and atomically writes the updated session
 // on success. If fn returns an error, the on-disk file is untouched.
 func (f *FileStore) Update(ctx context.Context, fn func(*Session) error) error {
-	if !fileStoreSupported {
-		return ErrUnsupportedPlatform
+	if err := f.validatePath(); err != nil {
+		return err
 	}
 	if err := f.lock.Lock(ctx); err != nil {
 		return err

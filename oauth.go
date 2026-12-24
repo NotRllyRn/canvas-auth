@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -48,10 +49,10 @@ func (t Token) Valid(now time.Time, skew time.Duration) bool {
 }
 
 // String redacts secret token values.
-func (t Token) String() string {
-	return fmt.Sprintf("Token{access_token=%s, refresh_token=%s, expiry=%s}",
-		redactPresence(t.AccessToken), redactPresence(t.RefreshToken), formatExpiry(t.Expiry))
-}
+func (t Token) String() string { return "Token{<redacted>}" }
+
+// LogValue keeps structured loggers from serializing credential fields.
+func (t Token) LogValue() slog.Value { return slog.StringValue(t.String()) }
 
 // GoString redacts secret token values for %#v formatting.
 func (t Token) GoString() string { return t.String() }
@@ -75,10 +76,10 @@ func (s Session) Empty() bool {
 }
 
 // String redacts client secret and token values.
-func (s Session) String() string {
-	return fmt.Sprintf("Session{base_url=%q, client_id=%q, client_secret=%s, user_id=%d, token=%s}",
-		s.BaseURL, s.ClientID, redactPresence(s.ClientSecret), s.UserID, s.Token.String())
-}
+func (s Session) String() string { return "Session{<redacted>}" }
+
+// LogValue keeps structured loggers from serializing credential fields.
+func (s Session) LogValue() slog.Value { return slog.StringValue(s.String()) }
 
 // GoString redacts client secret and token values for %#v formatting.
 func (s Session) GoString() string { return s.String() }
@@ -94,10 +95,10 @@ type MobileVerifyResult struct {
 }
 
 // String redacts client secret and API key values.
-func (m MobileVerifyResult) String() string {
-	return fmt.Sprintf("MobileVerifyResult{authorized=%t, result=%d, base_url=%q, client_id=%q, client_secret=%s, api_key=%s}",
-		m.Authorized, m.Result, m.BaseURL, m.ClientID, redactPresence(m.ClientSecret), redactPresence(m.APIKey))
-}
+func (m MobileVerifyResult) String() string { return "MobileVerifyResult{<redacted>}" }
+
+// LogValue keeps structured loggers from serializing credential fields.
+func (m MobileVerifyResult) LogValue() slog.Value { return slog.StringValue(m.String()) }
 
 // GoString redacts client secret and API key values for %#v formatting.
 func (m MobileVerifyResult) GoString() string { return m.String() }
@@ -237,10 +238,10 @@ type Login struct {
 }
 
 // String redacts client secret and CSRF state.
-func (l Login) String() string {
-	return fmt.Sprintf("Login{base_url=%q, client_id=%q, client_secret=%s, redirect_uri=%q, state=%s}",
-		l.BaseURL, l.ClientID, redactPresence(l.ClientSecret), l.RedirectURI, redactPresence(l.State))
-}
+func (l Login) String() string { return "Login{<redacted>}" }
+
+// LogValue keeps structured loggers from serializing credential fields.
+func (l Login) LogValue() slog.Value { return slog.StringValue(l.String()) }
 
 // GoString redacts client secret and CSRF state for %#v formatting.
 func (l Login) GoString() string { return l.String() }
@@ -257,10 +258,10 @@ type LoginOptions struct {
 }
 
 // String redacts client secret.
-func (o LoginOptions) String() string {
-	return fmt.Sprintf("LoginOptions{base_url=%q, client_id=%q, client_secret=%s, redirect_uri=%q, mobile=%t}",
-		o.BaseURL, o.ClientID, redactPresence(o.ClientSecret), o.RedirectURI, o.Mobile)
-}
+func (o LoginOptions) String() string { return "LoginOptions{<redacted>}" }
+
+// LogValue keeps structured loggers from serializing credential fields.
+func (o LoginOptions) LogValue() slog.Value { return slog.StringValue(o.String()) }
 
 // GoString redacts client secret for %#v formatting.
 func (o LoginOptions) GoString() string { return o.String() }
@@ -447,10 +448,10 @@ type ExchangeRequest struct {
 }
 
 // String redacts client secret and authorization code.
-func (r ExchangeRequest) String() string {
-	return fmt.Sprintf("ExchangeRequest{base_url=%q, client_id=%q, client_secret=%s, redirect_uri=%q, code=%s}",
-		r.BaseURL, r.ClientID, redactPresence(r.ClientSecret), r.RedirectURI, redactPresence(r.Code))
-}
+func (r ExchangeRequest) String() string { return "ExchangeRequest{<redacted>}" }
+
+// LogValue keeps structured loggers from serializing credential fields.
+func (r ExchangeRequest) LogValue() slog.Value { return slog.StringValue(r.String()) }
 
 // GoString redacts client secret and authorization code for %#v formatting.
 func (r ExchangeRequest) GoString() string { return r.String() }
@@ -784,20 +785,6 @@ func sanitizeTransportErr(err error) error {
 		return errors.New("HTTP transport error")
 	}
 	return errors.New("HTTP request error")
-}
-
-func redactPresence(s string) string {
-	if s == "" {
-		return "<empty>"
-	}
-	return "<redacted>"
-}
-
-func formatExpiry(t time.Time) string {
-	if t.IsZero() {
-		return "<none>"
-	}
-	return t.UTC().Format(time.RFC3339)
 }
 
 func nonEmpty(v, fallback string) string {

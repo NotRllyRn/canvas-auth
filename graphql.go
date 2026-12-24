@@ -26,6 +26,9 @@ type GraphQLError struct {
 	RequestID  string
 }
 
+// GoString keeps private response details out of debug output.
+func (e *GraphQLError) GoString() string { return e.Error() }
+
 func (e *GraphQLError) Error() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "canvasauth: graphql returned %d error(s)", len(e.Errors))
