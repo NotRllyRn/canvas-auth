@@ -79,17 +79,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		pinned = norm
 	}
 
-	var hc *http.Client
-	if cfg.HTTPClient != nil {
-		cp := *cfg.HTTPClient
-		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-		hc = &cp
-	} else {
-		hc = defaultHTTPClient()
-	}
-
 	ua := strings.TrimSpace(cfg.UserAgent)
 	if ua == "" {
 		ua = DefaultUserAgent
@@ -123,7 +112,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	return &Client{
 		tokens:              cfg.TokenSource,
 		pinnedBaseURL:       pinned,
-		httpClient:          hc,
+		httpClient:          clientWithoutRedirects(cfg.HTTPClient),
 		storageClient:       storageHC,
 		userAgent:           ua,
 		perPage:             perPage,

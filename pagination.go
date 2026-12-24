@@ -10,7 +10,6 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 )
 
@@ -168,36 +167,15 @@ func pathHasQueryParam(relPath, key string) bool {
 func canonicalURLKey(u *url.URL) string {
 	scheme := asciiLower(u.Scheme)
 	host := normalizeHostPort(scheme, u.Host)
+	base := scheme + "://" + host + u.EscapedPath()
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return scheme + "://" + host + u.EscapedPath() + "?" + u.RawQuery
+		return base + "?" + u.RawQuery
 	}
-	keys := make([]string, 0, len(q))
-	for k := range q {
-		keys = append(keys, k)
+	if len(q) == 0 {
+		return base
 	}
-	slices.Sort(keys)
-	var b strings.Builder
-	b.WriteString(scheme)
-	b.WriteString("://")
-	b.WriteString(host)
-	b.WriteString(u.EscapedPath())
-	if len(keys) > 0 {
-		b.WriteByte('?')
-		first := true
-		for _, k := range keys {
-			for _, v := range q[k] {
-				if !first {
-					b.WriteByte('&')
-				}
-				first = false
-				b.WriteString(url.QueryEscape(k))
-				b.WriteByte('=')
-				b.WriteString(url.QueryEscape(v))
-			}
-		}
-	}
-	return b.String()
+	return base + "?" + q.Encode()
 }
 
 // resolveSafeNextLink resolves a Link rel="next" target against currentURL and enforces

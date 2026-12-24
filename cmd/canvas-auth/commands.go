@@ -1083,22 +1083,11 @@ func readAllLimitWithContext(ctx context.Context, r io.Reader, maxBytes int64) (
 }
 
 func readPrivateSecretFile(path string) (string, error) {
-	f, info, err := openRegularFileNoFollow(path, true)
+	data, err := readBoundedFile(path, true)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = f.Close() }()
-	if info.Size() > maxSecretBytes {
-		return "", fmt.Errorf("secret file %q exceeds %d byte limit", path, maxSecretBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxSecretBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if int64(len(data)) > maxSecretBytes {
-		return "", fmt.Errorf("secret file %q exceeds %d byte limit", path, maxSecretBytes)
-	}
-	sec := strings.TrimSpace(string(data))
+	sec := strings.TrimSpace(data)
 	if sec == "" {
 		return "", usageError{msg: fmt.Sprintf("secret file %q is empty", path)}
 	}
@@ -1120,20 +1109,28 @@ func (a *app) readStringOrFile(ctx context.Context, val string) (string, error) 
 		}
 		return string(data), nil
 	}
-	f, info, err := openRegularFileNoFollow(p, false)
+	return readBoundedFile(p, false)
+}
+
+func readBoundedFile(path string, private bool) (string, error) {
+	limit, kind := int64(maxCLIInputBytes), "file"
+	if private {
+		limit, kind = maxSecretBytes, "secret file"
+	}
+	f, info, err := openRegularFileNoFollow(path, private)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = f.Close() }()
-	if info.Size() > maxCLIInputBytes {
-		return "", fmt.Errorf("file %q exceeds %d byte limit", p, maxCLIInputBytes)
+	defer f.Close()
+	if info.Size() > limit {
+		return "", fmt.Errorf("%s %q exceeds %d byte limit", kind, path, limit)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxCLIInputBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return "", err
 	}
-	if int64(len(data)) > maxCLIInputBytes {
-		return "", fmt.Errorf("file %q exceeds %d byte limit", p, maxCLIInputBytes)
+	if int64(len(data)) > limit {
+		return "", fmt.Errorf("%s %q exceeds %d byte limit", kind, path, limit)
 	}
 	return string(data), nil
 }

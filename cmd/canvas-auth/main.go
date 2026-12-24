@@ -347,25 +347,15 @@ func (a *app) openStore(g globalOpts) (canvasauth.Store, string, string, error) 
 	}
 	var store canvasauth.Store
 	var source, filePath string
-	switch {
-	case strings.TrimSpace(g.storePath) != "":
-		filePath = g.storePath
-		store = canvasauth.NewFileStore(filePath)
-		source = "file"
-	case hasEnv:
+	if hasEnv {
 		store = canvasauth.NewEnvStore(a.getenv)
 		source = "env"
-	case strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE")) != "":
-		filePath = strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE"))
-		store = canvasauth.NewFileStore(filePath)
-		source = "file"
-	default:
-		p, err := a.defaultStorePath()
+	} else {
+		var err error
+		store, filePath, err = a.fileStore(g)
 		if err != nil {
 			return nil, "", "", err
 		}
-		filePath = p
-		store = canvasauth.NewFileStore(filePath)
 		source = "file"
 	}
 	if g.baseURL != "" {
@@ -381,6 +371,10 @@ func (a *app) openFileStoreForLogin(g globalOpts) (*canvasauth.FileStore, string
 	if !posixPrivateFilesSupported {
 		return nil, "", canvasauth.ErrUnsupportedPlatform
 	}
+	return a.fileStore(g)
+}
+
+func (a *app) fileStore(g globalOpts) (*canvasauth.FileStore, string, error) {
 	if p := strings.TrimSpace(g.storePath); p != "" {
 		return canvasauth.NewFileStore(p), p, nil
 	}
