@@ -27,8 +27,7 @@ const (
 )
 
 type usageError struct {
-	msg     string
-	printed bool
+	msg string
 }
 
 func (e usageError) Error() string { return e.msg }
@@ -77,20 +76,24 @@ type globalOpts struct {
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("canvas-auth", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
+	if err := checkArguments(args); err != nil {
+		fmt.Fprintln(a.stderr, "error:", err)
+		return exitUsage
+	}
+	fs := flags("canvas-auth")
 	var g globalOpts
 	showVersion := fs.Bool("version", false, "print the CLI version and exit")
 	fs.StringVar(&g.storePath, "store", "", "path to credentials JSON file")
 	var local bool
 	fs.BoolVar(&local, "local", false, "use this Git checkout's private profile")
 	fs.StringVar(&g.baseURL, "base-url", "", "optional pinned Canvas origin (https://canvas.example.edu)")
-	fs.Usage = func() { a.printUsage() }
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printUsage(a.stdout)
 			return exitOK
 		}
+		fmt.Fprintln(a.stderr, "error: invalid global flags. See canvas-auth --help")
 		return exitUsage
 	}
 	if *showVersion {
@@ -99,10 +102,28 @@ func (a *app) run(ctx context.Context, args []string) int {
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		a.printUsage()
+		printUsage(a.stderr)
 		return exitUsage
 	}
 
+	cmd, cmdArgs := rest[0], rest[1:]
+	if cmd == "help" {
+		switch len(cmdArgs) {
+		case 0:
+			printUsage(a.stdout)
+			return exitOK
+		case 1:
+			cmd, cmdArgs = cmdArgs[0], []string{"--help"}
+		default:
+			fmt.Fprintln(a.stderr, "usage: canvas-auth help COMMAND")
+			return exitUsage
+		}
+	}
+	if len(cmdArgs) == 1 && (cmdArgs[0] == "-h" || cmdArgs[0] == "--help") {
+		// Offline help must work outside a checkout, even with --local.
+		local = false
+		g.baseURL = ""
+	}
 	g.storePath = strings.TrimSpace(g.storePath)
 	if local {
 		if err := a.selectLocal(ctx, &g, nil); err != nil {
@@ -119,7 +140,6 @@ func (a *app) run(ctx context.Context, args []string) int {
 		g.baseURL = norm
 	}
 
-	cmd, cmdArgs := rest[0], rest[1:]
 	var err error
 	switch cmd {
 	case "login":
@@ -140,11 +160,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		err = a.cmdUpload(ctx, g, cmdArgs)
 	case "submit":
 		err = a.cmdSubmit(ctx, g, cmdArgs)
-	case "help", "-h", "--help":
-		a.printUsage()
-		return exitOK
 	default:
-		err = usageError{msg: fmt.Sprintf("unknown command %q", cmd)}
+		err = usageError{msg: "unknown command. See canvas-auth --help"}
 	}
 
 	if err == nil {
@@ -153,14 +170,11 @@ func (a *app) run(ctx context.Context, args []string) int {
 	if errors.Is(err, flag.ErrHelp) {
 		return exitOK
 	}
+	fmt.Fprintln(a.stderr, "error:", err)
 	var ue usageError
 	if errors.As(err, &ue) {
-		if !ue.printed {
-			fmt.Fprintf(a.stderr, "error: %v\n", err)
-		}
 		return exitUsage
 	}
-	fmt.Fprintf(a.stderr, "error: %v\n", err)
 	if errors.Is(err, canvasauth.ErrNotLoggedIn) || errors.Is(err, canvasauth.ErrReauthRequired) {
 		return exitAuth
 	}
@@ -169,7 +183,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 
 // parseSubcommandFlags allows flags to appear before or after positional arguments while
 // respecting "--" as end-of-flags and delegating parsing/validation to flag.FlagSet.
-func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, map[string]bool, error) {
+func (a *app) parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, map[string]bool, error) {
 	type boolFlag interface {
 		IsBoolFlag() bool
 	}
@@ -210,9 +224,10 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, map[string
 
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printCommandHelp(a.stdout, fs)
 			return nil, nil, err
 		}
-		return nil, nil, usageError{msg: err.Error(), printed: true}
+		return nil, nil, usageError{msg: "invalid flags. See canvas-auth help " + fs.Name()}
 	}
 	setFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) {
@@ -265,29 +280,6 @@ func (p *pinnedOriginStore) Update(ctx context.Context, fn func(*canvasauth.Sess
 	})
 }
 
-func (a *app) printUsage() {
-	fmt.Fprintln(a.stderr, `canvas-auth — headless Canvas LMS OAuth2 CLI
-
-Global flags (before subcommand):
-  --version         print the CLI version and exit
-  --local           select this Git checkout's profile outside the worktree
-  --store PATH      credentials file path (mutually exclusive with CANVAS_* env credentials)
-  --base-url URL    pin expected Canvas origin (https://canvas.example.edu)
-
-Commands:
-  login             authenticate locally or set a CI secret (see login --help)
-  status            show local info, --verify live, or --check for private CI diagnostics
-  bundle            export CANVAS_AUTH_BUNDLE for CI secrets (--out PATH or --unsafe-stdout)
-  token             print a valid access token for other tools (requires --unsafe-stdout)
-  api               call a Canvas REST endpoint, e.g. api GET /api/v1/courses --all
-  graphql           execute a /api/graphql query
-  download          download a Canvas file atomically
-  upload            upload a local file via Canvas 3-step upload
-  submit            submit files, text, or a URL to an assignment
-
-Exit codes: 0 ok, 1 runtime/API error, 2 usage/config error, 3 login/reauth required`)
-}
-
 func (a *app) hasEnvCreds() bool {
 	for _, k := range []string{"CANVAS_AUTH_BUNDLE", "CANVAS_REFRESH_TOKEN", "CANVAS_ACCESS_TOKEN"} {
 		if strings.TrimSpace(a.getenv(k)) != "" {
@@ -338,6 +330,9 @@ func (a *app) fileStore(g globalOpts) (*canvasauth.FileStore, string, error) {
 		return canvasauth.NewFileStore(p), p, nil
 	}
 	if p := strings.TrimSpace(a.getenv("CANVAS_CREDENTIALS_FILE")); p != "" {
+		if canvasauth.IsCredentialBundle(p) {
+			return nil, "", usageError{msg: "CANVAS_CREDENTIALS_FILE needs a path. Set CANVAS_AUTH_BUNDLE for a bundle"}
+		}
 		return canvasauth.NewFileStore(p), p, nil
 	}
 	p, err := a.defaultStorePath()
@@ -352,18 +347,20 @@ func (a *app) openClient(g globalOpts) (*canvasauth.Client, *canvasauth.Refreshi
 	if err != nil {
 		return nil, nil, nil, "", "", err
 	}
+	client, ts, err := a.clientForStore(store, g.baseURL)
+	return client, ts, store, source, filePath, err
+}
+
+func (a *app) clientForStore(store canvasauth.Store, origin string) (*canvasauth.Client, *canvasauth.RefreshingTokenSource, error) {
 	ts, err := canvasauth.NewTokenSource(canvasauth.TokenSourceConfig{
 		Store: store,
 		OAuth: a.newOAuth(),
 	})
 	if err != nil {
-		return nil, nil, nil, "", "", err
+		return nil, nil, err
 	}
-	client, err := a.newClient(ts, g.baseURL)
-	if err != nil {
-		return nil, nil, nil, "", "", err
-	}
-	return client, ts, store, source, filePath, nil
+	client, err := a.newClient(ts, origin)
+	return client, ts, err
 }
 
 func (a *app) writeJSON(v any) error {
@@ -386,7 +383,7 @@ func (s *int64SliceFlag) String() string { return fmt.Sprint([]int64(*s)) }
 func (s *int64SliceFlag) Set(v string) error {
 	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 	if err != nil || n <= 0 {
-		return fmt.Errorf("invalid positive integer %q", v)
+		return errors.New("expected a positive integer")
 	}
 	*s = append(*s, n)
 	return nil

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -273,11 +274,16 @@ func TestHTTPSMandatoryByDefaultAndRedaction(t *testing.T) {
 	_, _ = envStore.Load(context.Background())
 	ts, _ := NewTokenSource(TokenSourceConfig{Store: memStore})
 
-	containers := []any{sess, sess.Token, login, loginOpts, exReq, mv, memStore, envStore, ts}
+	login.RedirectURI = "https://canvas.example.edu/callback?code=SECRET_CODE"
+	loginOpts.RedirectURI, exReq.RedirectURI = login.RedirectURI, login.RedirectURI
+	containers := []any{sess, sess.Token, sess.authSnapshot(), login, loginOpts, exReq, mv, memStore, envStore, ts}
 	for _, c := range containers {
-		for _, formatted := range []string{fmt.Sprint(c), fmt.Sprintf("%#v", c)} {
+		var buf strings.Builder
+		slog.New(slog.NewJSONHandler(&buf, nil)).Info("test", "credential", c)
+		for _, formatted := range []string{fmt.Sprint(c), fmt.Sprintf("%#v", c), buf.String()} {
 			if strings.Contains(formatted, "SECRET_") {
-				t.Fatalf("container %T leaked secret in %q", c, formatted)
+				t.Errorf("container %T exposed credential material", c)
+				break
 			}
 		}
 	}

@@ -77,7 +77,7 @@ func (e *AuthError) Unwrap() error {
 }
 
 // APIError describes a non-2xx Canvas HTTP API response without exposing sensitive headers,
-// URLs, or untrusted server metadata in Error(). Callers may inspect RequestID explicitly.
+// URLs, or untrusted server metadata in Error(). Inspect Method, Path and RequestID explicitly only in trusted contexts.
 type APIError struct {
 	Method    string
 	Path      string
@@ -86,9 +86,12 @@ type APIError struct {
 	Message   string
 }
 
+// GoString keeps private response details out of debug output.
+func (e *APIError) GoString() string { return e.Error() }
+
 func (e *APIError) Error() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "canvasauth: %s %s: HTTP %d", e.Method, e.Path, e.Status)
+	fmt.Fprintf(&b, "canvasauth: HTTP %d", e.Status)
 	if e.Message != "" {
 		b.WriteString(": ")
 		b.WriteString(e.Message)

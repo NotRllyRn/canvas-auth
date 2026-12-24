@@ -3,11 +3,14 @@ package canvasauth
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -286,5 +289,30 @@ func TestFileStoreCrossProcessLock(t *testing.T) {
 	}
 	if want := int64(procs * iters); got.UserID != want {
 		t.Fatalf("cross-process lock race: got %d increments, want %d", got.UserID, want)
+	}
+}
+
+func TestFileStoreRejectsBundleAsPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, token := range []string{"fixture", strings.Repeat("fixture", 50)} {
+		bundle, err := EncodeBundle(Session{BaseURL: "https://canvas.example.edu", Token: Token{AccessToken: token}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := NewFileStore(bundle)
+		var out strings.Builder
+		slog.New(slog.NewJSONHandler(&out, nil)).Info("test", "store", store)
+		if strings.Contains(fmt.Sprintf("%v %#v %s", store, store, out.String()), bundle) {
+			t.Error("formatted store exposed bundle")
+		}
+		if _, err := store.Load(t.Context()); err == nil || errors.Is(err, ErrNotLoggedIn) || strings.Contains(err.Error(), bundle) {
+			t.Error("load did not reject bundle path safely")
+		}
+		if err := store.Update(t.Context(), func(*Session) error { t.Error("unexpected update"); return nil }); err == nil || strings.Contains(err.Error(), bundle) {
+			t.Error("update did not reject bundle path safely")
+		}
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) > 0 {
+		t.Error("file or lock created for bundle")
 	}
 }

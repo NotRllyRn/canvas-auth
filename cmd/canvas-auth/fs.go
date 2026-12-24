@@ -166,3 +166,30 @@ func validateOpenedRegularFile(f *os.File, path string, requirePrivate bool) (os
 }
 
 var errOverwriteRefused = errors.New("destination file already exists")
+
+// Keep credential files out of request bodies, even when reached by a hard link.
+func (a *app) checkInput(g globalOpts, path string, info os.FileInfo) error {
+	paths := protectedStorePaths("file", g.storePath)
+	paths = append(paths, protectedStorePaths("file", a.getenv("CANVAS_CREDENTIALS_FILE"))...)
+	if a.defaultStoreFn != nil {
+		if p, err := a.defaultStorePath(); err == nil {
+			paths = append(paths, protectedStorePaths("file", p)...)
+		}
+	}
+	if isProtectedByPath(path, paths) || isProtectedByFileInfo(info, paths) {
+		return usageError{msg: "refusing to use a credentials or lock file as input"}
+	}
+	return nil
+}
+
+func (a *app) openInput(g globalOpts, path string, private bool) (*os.File, os.FileInfo, error) {
+	f, info, err := openRegularFileNoFollow(path, private)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := a.checkInput(g, path, info); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}

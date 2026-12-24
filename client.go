@@ -242,7 +242,7 @@ func (c *Client) doCanvasURL(
 	}
 	resp, err := c.sendCanvas(req, snap)
 	if err != nil {
-		return nil, fmt.Errorf("canvasauth: %s %s: %w", method, cleanPath, err)
+		return nil, fmt.Errorf("canvasauth: request failed: %w", err)
 	}
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
