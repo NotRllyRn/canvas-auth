@@ -271,10 +271,7 @@ func (c *Client) DownloadFile(ctx context.Context, fileID int64, dst io.Writer) 
 	if dst == nil {
 		return DownloadMeta{}, errors.New("canvasauth: destination writer is required")
 	}
-	snap, err := c.acquireSnapshot(ctx)
-	if err != nil {
-		return DownloadMeta{}, err
-	}
+	var snap AuthSnapshot
 	f, err := c.getFileMetaPinned(ctx, fileID, &snap)
 	if err != nil {
 		return DownloadMeta{}, err
@@ -301,12 +298,11 @@ func (c *Client) DownloadFile(ctx context.Context, fileID int64, dst io.Writer) 
 	return meta, nil
 }
 
-func (c *Client) getFileMetaPinned(ctx context.Context, fileID int64, pinned *AuthSnapshot) (fileMetadataRaw, error) {
+func (c *Client) getFileMetaPinned(ctx context.Context, fileID int64, snap *AuthSnapshot) (fileMetadataRaw, error) {
 	if fileID <= 0 {
 		return fileMetadataRaw{}, errors.New("canvasauth: fileID must be positive")
 	}
-	snap, err := c.acquireSnapshotMatching(ctx, pinned)
-	if err != nil {
+	if err := c.updateSnapshot(ctx, snap); err != nil {
 		return fileMetadataRaw{}, err
 	}
 	path := fmt.Sprintf("/api/v1/files/%d", fileID)
@@ -336,10 +332,10 @@ func (c *Client) getFileMetaPinned(ctx context.Context, fileID int64, pinned *Au
 // and once a hop leaves the Canvas origin onto external storage, Canvas credentials are never
 // attached on that hop or any subsequent hop.
 func (c *Client) DownloadURL(ctx context.Context, rawURL string, dst io.Writer) (DownloadMeta, error) {
-	return c.downloadURLPinned(ctx, rawURL, dst, nil, nil)
+	return c.downloadURLPinned(ctx, rawURL, dst, &AuthSnapshot{}, nil)
 }
 
-func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Writer, pinned *AuthSnapshot, size *int64) (DownloadMeta, error) {
+func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Writer, snap *AuthSnapshot, size *int64) (DownloadMeta, error) {
 	if dst == nil {
 		return DownloadMeta{}, errors.New("canvasauth: destination writer is required")
 	}
@@ -348,8 +344,7 @@ func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Wr
 		return DownloadMeta{}, errors.New("canvasauth: invalid download URL")
 	}
 
-	snap, err := c.acquireSnapshotMatching(ctx, pinned)
-	if err != nil {
+	if err := c.updateSnapshot(ctx, snap); err != nil {
 		return DownloadMeta{}, err
 	}
 	canvasBaseU, err := parseAbsoluteURL(snap.BaseURL, c.allowInsecure)
@@ -375,7 +370,7 @@ func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Wr
 				return DownloadMeta{}, errors.New("canvasauth: download URL contains unsafe path segments")
 			}
 			req.Header.Set("Accept", "*/*")
-			resp, err = c.sendCanvas(req, &snap)
+			resp, err = c.sendCanvas(req, snap)
 			if err != nil {
 				return DownloadMeta{}, err
 			}
@@ -469,45 +464,6 @@ func (c *Client) downloadURLPinned(ctx context.Context, rawURL string, dst io.Wr
 	return DownloadMeta{}, errors.New("canvasauth: download exceeded redirect limit")
 }
 
-// acquireSnapshotMatching obtains a session snapshot and enforces that both the Canvas origin
-// and the authenticated account identity match pinned (when non-nil).
-func (c *Client) acquireSnapshotMatching(ctx context.Context, pinned *AuthSnapshot) (AuthSnapshot, error) {
-	snap, err := c.acquireSnapshot(ctx)
-	if err != nil {
-		return AuthSnapshot{}, err
-	}
-	if pinned != nil && !sameSessionIdentity(*pinned, snap) {
-		return AuthSnapshot{}, errors.New("canvasauth: session origin or account changed mid-operation")
-	}
-	return snap, nil
-}
-
-func sameAccountOrigin(a, b AuthSnapshot) bool {
-	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID {
-		return false
-	}
-	if a.UserID != 0 && b.UserID != 0 {
-		return a.UserID == b.UserID
-	}
-	// If either side has UserID == 0 (e.g. EnvStore without UserID, or learning UserID on refresh),
-	// require matching non-empty GrantID (stable across refresh_token rotation).
-	return a.GrantID != "" && a.GrantID == b.GrantID
-}
-
-func sameSessionIdentity(a, b AuthSnapshot) bool {
-	if a.BaseURL != b.BaseURL || a.ClientID != b.ClientID {
-		return false
-	}
-	if a.UserID != 0 && b.UserID != 0 {
-		return a.UserID == b.UserID
-	}
-	if a.GrantID != "" && a.GrantID == b.GrantID {
-		return true
-	}
-	// Fallback when neither UserID nor GrantID is set: require identical bearer token.
-	return a.UserID == b.UserID && a.AccessToken != "" && a.AccessToken == b.AccessToken
-}
-
 // paramPair preserves exact JSON key order for S3/InstFS pre-signed multipart uploads.
 type paramPair struct {
 	Key   string
@@ -581,10 +537,10 @@ type uploadInitResponse struct {
 //  3. Finalize on the Canvas origin (non-replayable POST to create_success on 3xx Location,
 //     or decode File / GET file metadata Location on 201/200).
 func (c *Client) Upload(ctx context.Context, req UploadRequest) (File, error) {
-	return c.uploadPinned(ctx, req, nil)
+	return c.uploadPinned(ctx, req, &AuthSnapshot{})
 }
 
-func (c *Client) uploadPinned(ctx context.Context, req UploadRequest, pinned *AuthSnapshot) (File, error) {
+func (c *Client) uploadPinned(ctx context.Context, req UploadRequest, snap *AuthSnapshot) (File, error) {
 	if err := validateRelativePath(req.InitPath); err != nil {
 		return File{}, err
 	}
@@ -610,8 +566,7 @@ func (c *Client) uploadPinned(ctx context.Context, req UploadRequest, pinned *Au
 	}
 
 	// Step 1: Initiate upload on Canvas (POST, never retried).
-	snap, err := c.acquireSnapshotMatching(ctx, pinned)
-	if err != nil {
+	if err := c.updateSnapshot(ctx, snap); err != nil {
 		return File{}, err
 	}
 	canvasBaseU, err := parseAbsoluteURL(snap.BaseURL, c.allowInsecure)
@@ -817,7 +772,7 @@ type emptyNonReplayableBody struct{}
 func (emptyNonReplayableBody) Read([]byte) (int, error) { return 0, io.EOF }
 func (emptyNonReplayableBody) Close() error             { return nil }
 
-func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap AuthSnapshot, canvasBaseU, uploadU *url.URL, rawLoc, method string) (File, error) {
+func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap *AuthSnapshot, canvasBaseU, uploadU *url.URL, rawLoc, method string) (File, error) {
 	ref, err := url.Parse(rawLoc)
 	if err != nil || ref.User != nil {
 		return File{}, errors.New("canvasauth: malformed upload confirmation Location")

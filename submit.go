@@ -29,10 +29,10 @@ type SubmitRequest struct {
 // SubmitAssignment creates an assignment submission on Canvas.
 // Submissions are non-idempotent POST writes and are never automatically retried on 401 or timeout.
 func (c *Client) SubmitAssignment(ctx context.Context, courseID, assignmentID int64, req SubmitRequest) (Submission, error) {
-	return c.submitAssignmentPinned(ctx, courseID, assignmentID, req, nil)
+	return c.submitAssignmentPinned(ctx, courseID, assignmentID, req, &AuthSnapshot{})
 }
 
-func (c *Client) submitAssignmentPinned(ctx context.Context, courseID, assignmentID int64, req SubmitRequest, pinned *AuthSnapshot) (Submission, error) {
+func (c *Client) submitAssignmentPinned(ctx context.Context, courseID, assignmentID int64, req SubmitRequest, snap *AuthSnapshot) (Submission, error) {
 	if courseID <= 0 || assignmentID <= 0 {
 		return Submission{}, errors.New("canvasauth: courseID and assignmentID must be positive")
 	}
@@ -71,8 +71,7 @@ func (c *Client) submitAssignmentPinned(ctx context.Context, courseID, assignmen
 		form.Set("comment[text_comment]", req.Comment)
 	}
 
-	snap, err := c.acquireSnapshotMatching(ctx, pinned)
-	if err != nil {
+	if err := c.updateSnapshot(ctx, snap); err != nil {
 		return Submission{}, err
 	}
 	path := fmt.Sprintf("/api/v1/courses/%d/assignments/%d/submissions", courseID, assignmentID)
@@ -110,16 +109,12 @@ func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentI
 	if err != nil {
 		return Submission{}, nil, err
 	}
-	initialSnap, err := c.acquireSnapshot(ctx)
-	if err != nil {
-		return Submission{}, nil, err
-	}
-
+	var snap AuthSnapshot
 	uploaded := make([]File, 0, len(files))
 	ids := make([]int64, 0, len(files))
 	for _, fReq := range files {
 		fReq.InitPath = initPath
-		f, err := c.uploadPinned(ctx, fReq, &initialSnap)
+		f, err := c.uploadPinned(ctx, fReq, &snap)
 		if err != nil {
 			return Submission{}, uploaded, err
 		}
@@ -131,7 +126,7 @@ func (c *Client) UploadAndSubmitFiles(ctx context.Context, courseID, assignmentI
 		SubmissionType: SubmissionOnlineUpload,
 		FileIDs:        ids,
 		Comment:        comment,
-	}, &initialSnap)
+	}, &snap)
 	if err != nil {
 		return Submission{}, uploaded, err
 	}

@@ -74,10 +74,13 @@ type TokenSourceConfig struct {
 	Now            func() time.Time
 }
 
+var errOriginMismatch = errors.New("canvasauth: session origin does not match client BaseURL")
+
 type refreshFlight struct {
-	done chan struct{}
-	snap AuthSnapshot
-	err  error
+	baseURL string
+	done    chan struct{}
+	snap    AuthSnapshot
+	err     error
 }
 
 // RefreshingTokenSource coordinates in-process single-flight and cross-process store-locked
@@ -174,6 +177,11 @@ func (ts *RefreshingTokenSource) Token(ctx context.Context) (string, error) {
 
 // Snapshot atomically returns the normalized Canvas origin and valid bearer token from one session state.
 func (ts *RefreshingTokenSource) Snapshot(ctx context.Context) (AuthSnapshot, error) {
+	return ts.snapshot(ctx, "")
+}
+
+// The pin belongs to the caller, not the shared token source.
+func (ts *RefreshingTokenSource) snapshot(ctx context.Context, pin string) (AuthSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return AuthSnapshot{}, err
 	}
@@ -191,6 +199,9 @@ func (ts *RefreshingTokenSource) Snapshot(ctx context.Context) (AuthSnapshot, er
 		if err != nil {
 			return AuthSnapshot{}, err
 		}
+		if pin != "" && norm != pin {
+			return AuthSnapshot{}, errOriginMismatch
+		}
 		if sess.Token.Valid(ts.now(), ts.skew) {
 			sess.BaseURL = norm
 			return AuthSnapshot{
@@ -203,7 +214,7 @@ func (ts *RefreshingTokenSource) Snapshot(ctx context.Context) (AuthSnapshot, er
 		}
 	}
 
-	return ts.refreshSingleFlight(ctx, "")
+	return ts.refreshSingleFlight(ctx, "", pin)
 }
 
 // RefreshAfter401 handles an HTTP 401 for rejectedToken.
@@ -218,17 +229,21 @@ func (ts *RefreshingTokenSource) RefreshAfter401(ctx context.Context, rejectedTo
 // RefreshSnapshotAfter401 handles an HTTP 401 for rejectedToken and atomically returns the
 // refreshed token together with the exact Canvas origin it belongs to.
 func (ts *RefreshingTokenSource) RefreshSnapshotAfter401(ctx context.Context, rejectedToken string) (AuthSnapshot, error) {
+	return ts.refreshAfter401(ctx, rejectedToken, "")
+}
+
+func (ts *RefreshingTokenSource) refreshAfter401(ctx context.Context, rejectedToken, pin string) (AuthSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return AuthSnapshot{}, err
 	}
-	snap, err := ts.refreshSingleFlight(ctx, rejectedToken)
+	snap, err := ts.refreshSingleFlight(ctx, rejectedToken, pin)
 	if err != nil {
 		return AuthSnapshot{}, err
 	}
 	// If we joined a concurrent normal Token() flight that reused the still-unexpired
 	// rejectedToken, force one fresh rotation so we never hand back the rejected token.
 	if rejectedToken != "" && snap.AccessToken == rejectedToken {
-		snap, err = ts.refreshSingleFlight(ctx, rejectedToken)
+		snap, err = ts.refreshSingleFlight(ctx, rejectedToken, pin)
 		if err != nil {
 			return AuthSnapshot{}, err
 		}
@@ -236,15 +251,21 @@ func (ts *RefreshingTokenSource) RefreshSnapshotAfter401(ctx context.Context, re
 	return snap, nil
 }
 
-func (ts *RefreshingTokenSource) refreshSingleFlight(ctx context.Context, rejectedToken string) (AuthSnapshot, error) {
+func (ts *RefreshingTokenSource) refreshSingleFlight(ctx context.Context, rejectedToken, pin string) (AuthSnapshot, error) {
 	ts.mu.Lock()
-	if ts.flight != nil {
+	for ts.flight != nil {
 		fl := ts.flight
 		ts.mu.Unlock()
-		return waitForFlight(ctx, fl)
+		snap, err := waitForFlight(ctx, fl)
+		if !errors.Is(err, errOriginMismatch) || fl.baseURL == pin {
+			return snap, err
+		}
+		// A different caller's pin stopped the exchange. Recheck under
+		// our own pin without starting parallel refreshes.
+		ts.mu.Lock()
 	}
 
-	fl := &refreshFlight{done: make(chan struct{})}
+	fl := &refreshFlight{done: make(chan struct{}), baseURL: pin}
 	ts.flight = fl
 	ts.mu.Unlock()
 
@@ -254,7 +275,7 @@ func (ts *RefreshingTokenSource) refreshSingleFlight(ctx context.Context, reject
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ts.refreshTimeout)
 		defer cancel()
 
-		snap, err := ts.refreshUnderStoreLock(refreshCtx, rejectedToken)
+		snap, err := ts.refreshUnderStoreLock(refreshCtx, rejectedToken, pin)
 
 		ts.mu.Lock()
 		fl.snap = snap
@@ -276,7 +297,7 @@ func waitForFlight(ctx context.Context, fl *refreshFlight) (AuthSnapshot, error)
 	}
 }
 
-func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, rejectedToken string) (AuthSnapshot, error) {
+func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, rejectedToken, pin string) (AuthSnapshot, error) {
 	ts.mu.Lock()
 	var pendingCopy *Session
 	var pendingPrevRefresh, pendingPrevAccess string
@@ -300,6 +321,10 @@ func (ts *RefreshingTokenSource) refreshUnderStoreLock(ctx context.Context, reje
 		norm, err := normalizeOrigin(s.BaseURL, ts.oauth.allowInsecureHTTP())
 		if err != nil {
 			return err
+		}
+		// A concurrent login can replace the store between Load and Update.
+		if pin != "" && norm != pin {
+			return errOriginMismatch
 		}
 		s.BaseURL = norm
 

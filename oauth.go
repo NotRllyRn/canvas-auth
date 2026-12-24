@@ -546,6 +546,10 @@ func (o *OAuthClient) Refresh(ctx context.Context, current Session) (Session, er
 		return Session{}, err
 	}
 
+	if tr.User != nil && tr.User.ID != 0 && (tr.User.ID < 0 || current.UserID != 0 && tr.User.ID != current.UserID) {
+		return Session{}, &AuthError{Op: "refresh", Description: "refresh response user ID does not match session", Err: ErrReauthRequired}
+	}
+
 	updated := current
 	updated.BaseURL = baseURL
 	if updated.GrantID == "" {

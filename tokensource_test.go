@@ -436,7 +436,7 @@ func TestRefreshAfter401JoiningFlightNeverReturnsRejectedToken(t *testing.T) {
 	// Start a normal flight that will observe the still-unexpired rejected-tok.
 	normalDone := make(chan AuthSnapshot, 1)
 	go func() {
-		snap, _ := ts.refreshSingleFlight(context.Background(), "")
+		snap, _ := ts.refreshSingleFlight(context.Background(), "", "")
 		normalDone <- snap
 	}()
 	<-enteredUpdate

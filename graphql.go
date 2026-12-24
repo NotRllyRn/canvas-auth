@@ -61,8 +61,8 @@ func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[str
 		return nil, fmt.Errorf("canvasauth: encode graphql request: %w", err)
 	}
 
-	snap, err := c.acquireSnapshot(ctx)
-	if err != nil {
+	var snap AuthSnapshot
+	if err := c.updateSnapshot(ctx, &snap); err != nil {
 		return nil, err
 	}
 	fullURL, cleanPath, err := buildAPIURL(snap.BaseURL, "/api/graphql", nil)
@@ -70,7 +70,7 @@ func (c *Client) GraphQLRaw(ctx context.Context, query string, variables map[str
 		return nil, err
 	}
 
-	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, snap, "application/json", bytes.NewReader(payload), true)
+	resp, err := c.doCanvasURL(ctx, http.MethodPost, fullURL, cleanPath, &snap, "application/json", bytes.NewReader(payload), true)
 	if err != nil {
 		return nil, err
 	}
