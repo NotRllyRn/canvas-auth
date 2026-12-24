@@ -115,14 +115,10 @@ type OAuthClient struct {
 // noRedirectHTTPClient always copies any caller-provided HTTPClient and disables redirects
 // so OAuth token exchanges and mobile discovery can never replay credentials or downgrade to HTTP.
 func (o *OAuthClient) noRedirectHTTPClient() *http.Client {
-	if o != nil && o.HTTPClient != nil {
-		cp := *o.HTTPClient
-		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-		return &cp
+	if o == nil {
+		return clientWithoutRedirects(nil)
 	}
-	return defaultHTTPClient()
+	return clientWithoutRedirects(o.HTTPClient)
 }
 
 func (o *OAuthClient) ssoURL() string {
@@ -627,13 +623,15 @@ func (o *OAuthClient) postToken(ctx context.Context, op, baseURL string, form ur
 	return tr, nil
 }
 
-func defaultHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+func clientWithoutRedirects(base *http.Client) *http.Client {
+	client := http.Client{Timeout: 30 * time.Second}
+	if base != nil {
+		client = *base
 	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &client
 }
 
 func computeExpiry(now time.Time, expiresIn int64) time.Time {

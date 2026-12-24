@@ -221,73 +221,21 @@ func publishFromStageFD(stagefd, dirfd int, leaf string, opts writeFileOpts, dis
 	return nil
 }
 
-func writeFileAtomic(destPath string, opts writeFileOpts, writeFn func(io.Writer) error) error {
-	isAbs, _, dirParts, leaf, err := splitRawPath(destPath)
-	if err != nil {
-		return err
-	}
-	if isProtectedByPath(destPath, opts.protectedPaths) {
-		return usageError{msg: "refusing to overwrite active credentials store file"}
-	}
-	dirPerm := uint32(0o755)
-	fileMode := uint32(0o666)
-	if opts.private {
-		dirPerm = 0o700
-		fileMode = 0o600
-	}
-	dirfd, err := openDirFDNoSymlinks(isAbs, dirParts, true, dirPerm)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = syscall.Close(dirfd) }()
-
-	if err := checkLeafAbsentInDirFD(dirfd, leaf, opts, destPath); err != nil {
-		return err
-	}
-
-	stagefd, stageName, tmp, err := createPrivateStageInDirFD(dirfd, fileMode)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = syscall.Unlinkat(stagefd, "out")
-		_ = syscall.Close(stagefd)
-		_ = unlinkatFlags(dirfd, stageName, linuxATRemoveDir)
-	}()
-
-	if err := writeFn(tmp); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
-	return publishFromStageFD(stagefd, dirfd, leaf, opts, destPath)
-}
-
-func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn func(io.Writer) (string, error)) (string, error) {
-	isAbs, _, dirParts, err := splitRawDir(outDir)
-	if err != nil {
-		return "", err
-	}
-	dirPerm := uint32(0o755)
-	fileMode := uint32(0o666)
-	if opts.private {
-		dirPerm = 0o700
-		fileMode = 0o600
-	}
-	dirfd, err := openDirFDNoSymlinks(isAbs, dirParts, true, dirPerm)
+func (dest fileDestination) stage(opts writeFileOpts, write func(io.Writer) (string, error)) (string, error) {
+	dirPerm, fileMode := writeFileModes(opts.private)
+	dirfd, err := openDirFDNoSymlinks(dest.abs, dest.parts, true, uint32(dirPerm))
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = syscall.Close(dirfd) }()
 
-	stagefd, stageName, tmp, err := createPrivateStageInDirFD(dirfd, fileMode)
+	if dest.leaf != "" {
+		if err := checkLeafAbsentInDirFD(dirfd, dest.leaf, opts, dest.path); err != nil {
+			return "", err
+		}
+	}
+
+	stagefd, stageName, tmp, err := createPrivateStageInDirFD(dirfd, uint32(fileMode))
 	if err != nil {
 		return "", err
 	}
@@ -297,22 +245,11 @@ func writeFileInDirDynamic(outDir string, opts writeFileOpts, writeAndNameFn fun
 		_ = unlinkatFlags(dirfd, stageName, linuxATRemoveDir)
 	}()
 
-	leaf, err := writeAndNameFn(tmp)
-	if err != nil {
-		_ = tmp.Close()
+	if err := dest.writeAndClose(tmp, write); err != nil {
 		return "", err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+	if err := publishFromStageFD(stagefd, dirfd, dest.leaf, opts, dest.path); err != nil {
 		return "", err
 	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-
-	destPath := filepath.Join(outDir, leaf)
-	if err := publishFromStageFD(stagefd, dirfd, leaf, opts, destPath); err != nil {
-		return "", err
-	}
-	return destPath, nil
+	return dest.path, nil
 }

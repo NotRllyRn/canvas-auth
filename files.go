@@ -102,83 +102,41 @@ func SanitizeFilename(name string) (string, error) {
 // (which may wrap OAuth credentials), disables environment proxies when enforcing public IPs,
 // and blocks private/loopback/link-local IPs at dial time unless allowPrivate is true.
 func buildStorageHTTPClient(supplied *http.Client, allowPrivate bool) (*http.Client, error) {
-	noRedirect := func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	newHardenedTransport := func(base *http.Transport) (*http.Transport, error) {
-		if base != nil && !allowPrivate {
-			if base.DialTLSContext != nil || base.DialTLS != nil {
-				return nil, errors.New("canvasauth: custom StorageHTTPClient DialTLS cannot enforce public IP checks unless AllowPrivateStorage is enabled")
-			}
-			if len(base.TLSNextProto) > 0 {
-				return nil, errors.New("canvasauth: custom StorageHTTPClient TLSNextProto cannot enforce public IP checks unless AllowPrivateStorage is enabled")
-			}
-		}
-		var tlsCfg *tls.Config
-		if base != nil && base.TLSClientConfig != nil {
-			tlsCfg = base.TLSClientConfig.Clone()
-		}
-		tr := &http.Transport{
-			TLSClientConfig:       tlsCfg,
-			MaxIdleConns:          32,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
-		if !allowPrivate {
-			// Build a fresh HTTP/1.1 transport with no Proxy, DialTLS, or TLSNextProto callbacks
-			// and ALPN/Protocols locked to http/1.1 so every HTTP and HTTPS connection MUST pass through safePublicDialContext.
-			tr.TLSClientConfig = cloneTLSForHTTP1(tr.TLSClientConfig)
-			tr.Protocols = http1OnlyProtocols()
-			tr.Proxy = nil
-			tr.ForceAttemptHTTP2 = false
-			tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-			dialer := &net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}
-			tr.DialContext = safePublicDialContext(dialer)
-		} else if base != nil {
-			return base.Clone(), nil
-		}
-		return tr, nil
-	}
-
+	client := clientWithoutRedirects(supplied)
+	client.Jar = nil
 	if supplied == nil {
-		tr, err := newHardenedTransport(nil)
-		if err != nil {
-			return nil, err
-		}
-		return &http.Client{
-			Transport:     tr,
-			Timeout:       5 * time.Minute,
-			CheckRedirect: noRedirect,
-		}, nil
+		client.Timeout = 5 * time.Minute
+	} else if allowPrivate {
+		return client, nil
 	}
 
-	cp := *supplied
-	cp.Jar = nil
-	cp.CheckRedirect = noRedirect
-	if allowPrivate {
-		return &cp, nil
+	// Only carry TLS settings into the fresh storage transport. In particular,
+	// never inherit a proxy, dialer, or alternate protocol implementation.
+	tr := &http.Transport{
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
-	switch tr := cp.Transport.(type) {
-	case nil:
-		ht, err := newHardenedTransport(nil)
-		if err != nil {
-			return nil, err
-		}
-		cp.Transport = ht
-	case *http.Transport:
-		ht, err := newHardenedTransport(tr)
-		if err != nil {
-			return nil, err
-		}
-		cp.Transport = ht
-	default:
+	base, ok := client.Transport.(*http.Transport)
+	if client.Transport != nil && !ok {
 		return nil, errors.New("canvasauth: custom StorageHTTPClient.Transport cannot enforce dial-time public IP checks unless AllowPrivateStorage is enabled")
 	}
-	return &cp, nil
+	if base != nil {
+		if base.DialTLSContext != nil || base.DialTLS != nil {
+			return nil, errors.New("canvasauth: custom StorageHTTPClient DialTLS cannot enforce public IP checks unless AllowPrivateStorage is enabled")
+		}
+		if len(base.TLSNextProto) > 0 {
+			return nil, errors.New("canvasauth: custom StorageHTTPClient TLSNextProto cannot enforce public IP checks unless AllowPrivateStorage is enabled")
+		}
+		tr.TLSClientConfig = base.TLSClientConfig
+	}
+	if !allowPrivate {
+		forceHTTP1(tr)
+		tr.DialContext = safePublicDialContext(&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second})
+	}
+	client.Transport = tr
+	return client, nil
 }
 
 func safePublicDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -855,48 +813,31 @@ func (c *Client) confirmUploadOnCanvas(ctx context.Context, snap *AuthSnapshot, 
 // oneShotCanvasHTTPClient disables keep-alives and HTTP/2 (including ALPN NextProtos) on
 // cloned *http.Transport so Go never negotiates h2 while sending HTTP/1.1 or replays on a pooled socket.
 func (c *Client) oneShotCanvasHTTPClient() *http.Client {
-	cp := *c.httpClient
-	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
+	client := clientWithoutRedirects(c.httpClient)
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
 	}
-	switch tr := cp.Transport.(type) {
-	case nil:
-		if def, ok := http.DefaultTransport.(*http.Transport); ok {
-			cl := def.Clone()
-			cl.DisableKeepAlives = true
-			cl.ForceAttemptHTTP2 = false
-			cl.Protocols = http1OnlyProtocols()
-			cl.TLSClientConfig = cloneTLSForHTTP1(cl.TLSClientConfig)
-			cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-			cp.Transport = cl
-		}
-	case *http.Transport:
+	if tr, ok := base.(*http.Transport); ok {
 		cl := tr.Clone()
 		cl.DisableKeepAlives = true
-		cl.ForceAttemptHTTP2 = false
-		cl.Protocols = http1OnlyProtocols()
-		cl.TLSClientConfig = cloneTLSForHTTP1(cl.TLSClientConfig)
-		cl.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-		cp.Transport = cl
+		forceHTTP1(cl)
+		client.Transport = cl
 	}
-	return &cp
+	return client
 }
 
-func http1OnlyProtocols() *http.Protocols {
-	p := new(http.Protocols)
-	p.SetHTTP1(true)
-	return p
-}
-
-func cloneTLSForHTTP1(base *tls.Config) *tls.Config {
-	var cfg *tls.Config
-	if base != nil {
-		cfg = base.Clone()
+func forceHTTP1(tr *http.Transport) {
+	tr.Protocols = new(http.Protocols)
+	tr.Protocols.SetHTTP1(true)
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{}
 	} else {
-		cfg = &tls.Config{}
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
 	}
-	cfg.NextProtos = []string{"http/1.1"}
-	return cfg
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
 }
 
 func buildMultipartEnvelope(boundary string, params []paramPair, fileParam, filename, contentType string) (prefix, suffix []byte, err error) {
