@@ -2,7 +2,7 @@
 
 ## Check access
 
-With the current checkout installed, run `canvas-auth status --check` to make one live identity check. This is a diagnostic. A job can run its read directly without a separate check.
+With [canvas-auth v0.2.0 or later](guide.md#install-the-cli), run `canvas-auth status --check` to make one live identity check. This is a diagnostic. A job can run its read directly without a separate check.
 
 ```json
 {
@@ -33,7 +33,7 @@ Use private directories for credentials. On macOS, BSD and illumos, use trusted 
 
 ## Repository login
 
-These login options require a build from this checkout or a release that includes them. They are absent from `v0.1.0`. Run setup on your trusted workstation. For a static CI secret, choose a client with a reusable refresh token. See [rotation and concurrency](#important-rotation--concurrency-caveats).
+Run setup on your trusted workstation. For a static CI secret, choose a client with a reusable refresh token. See [rotation and concurrency](#important-rotation--concurrency-caveats).
 
 ### GitHub and Blacksmith
 
@@ -99,9 +99,7 @@ canvas-auth bundle --unsafe-stdout | gh secret set CANVAS_AUTH_BUNDLE
 
 ## GitHub Actions Example
 
-Use a published [release](https://github.com/NotRllyRn/canvas-auth/releases) and pin its version. The example uses `v0.1.0` on a GitHub-hosted Linux x64 runner. It needs neither a checkout nor a Go installation.
-
-For another repository, store a fine-grained GitHub token with **Contents: read** on the private `NotRllyRn/canvas-auth` repository as `CANVAS_AUTH_RELEASE_TOKEN`. The caller’s default `GITHUB_TOKEN` only covers its own repository. Keep the release token and Canvas bundle in separate steps.
+This job downloads [v0.2.0](https://github.com/NotRllyRn/canvas-auth/releases/tag/v0.2.0) on a GitHub-hosted Linux x64 runner. Only the final step receives your Canvas secret. The example keeps the result on the temporary runner. Add a step to process it before the job ends.
 
 ```yaml
 name: Sync Canvas Coursework
@@ -121,18 +119,13 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     env:
-      VERSION: v0.1.0
-      SHA256: 11e683e804c7886b35680532580fe3986ed9334f162f649a814a8dcc27e7e088
+      VERSION: v0.2.0
+      SHA256: 4f732fe87526a5261e3e73dba66a72009c6e647d6c475852c0ae91fb7335a6ee
     steps:
-      - name: Download the pinned CLI
-        env:
-          GH_TOKEN: ${{ secrets.CANVAS_AUTH_RELEASE_TOKEN }}
-        run: |
-          gh release download "$VERSION" --repo NotRllyRn/canvas-auth \
-            --pattern "canvas-auth-$VERSION-linux-amd64"
-      - name: Verify and install
+      - name: Download and verify the CLI
         run: |
           asset="canvas-auth-$VERSION-linux-amd64"
+          curl -fsSL "https://github.com/NotRllyRn/canvas-auth/releases/download/$VERSION/$asset" -o "$asset"
           printf '%s  %s\n' "$SHA256" "$asset" | sha256sum --check -
           install -m 755 "$asset" "$RUNNER_TEMP/canvas-auth"
           test "$("$RUNNER_TEMP/canvas-auth" --version)" = "$VERSION"
@@ -154,7 +147,7 @@ From a clean checkout of the reviewed commit on Linux x64 with Go 1.25+, Bash, G
 
 ```bash
 set -euo pipefail
-version=v0.1.0
+version=v0.2.1
 out="dist/$version"
 test -z "$(git status --porcelain)"
 tag=$(git ls-remote --tags origin "refs/tags/$version")
