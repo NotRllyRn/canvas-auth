@@ -290,6 +290,23 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 		if storageHits.Load() != storageBefore || dst.Len() != 0 {
 			t.Error("private download reached storage or wrote bytes")
 		}
+
+		// Exercise the transport independently of the URL check, including name resolution.
+		tr, ok := c.storageClient.Transport.(*http.Transport)
+		if !ok || tr.DialContext == nil {
+			t.Fatal("missing storage dial guard")
+		}
+		addr := storageSrv.Listener.Addr().String()
+		_, port, _ := net.SplitHostPort(addr)
+		for _, target := range []string{addr, net.JoinHostPort("localhost", port)} {
+			conn, err := tr.DialContext(t.Context(), "tcp", target)
+			if conn != nil {
+				conn.Close()
+			}
+			if err == nil || err.Error() != "canvasauth: storage destination resolves to non-public IP address" {
+				t.Errorf("expected dial guard to block %s, got %v", target, err)
+			}
+		}
 	}
 	t.Run("strict default storage client", func(t *testing.T) { checkPrivateBlocked(t, strictClient) })
 

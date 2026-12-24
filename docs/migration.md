@@ -14,7 +14,9 @@ Use these commands with your usual global flags. Replace the example course ID `
 
 Omit the enrollment filter for all courses or the items query for modules alone. Replace each `--include term` with `--query 'include[]=term'`. Use `--query key=value` for the remaining filters. The flags `--state`, `--order-by` and `--search` map to `enrollment_state`, `order_by` and `search_term`. The keys `bucket` and `sort` keep their names.
 
-**Output changes.** The four list commands returned one array. `api --all` streams JSON Lines. Empty lists produce no lines. A later page can fail after earlier output has been written. Check the exit code before using the result or replacing saved state. To collect an array in Go, use `Paginate[json.RawMessage]`. The CLI stream keeps the page and byte limits. The Go slice helper also caps the number of items.
+**Output changes.** The four list commands returned one array. `api --all` streams JSON Lines. Empty lists produce no lines. A later page can fail after earlier output has been written. Check the exit code before using the result or replacing saved state. The CLI stream keeps the page and byte limits.
+
+To collect an array in Go, use `Paginate[json.RawMessage]`. This also caps the number of items. After a successful call, replace a nil result with `[]json.RawMessage{}` before marshaling if you need `[]` for an empty list. A nil slice encodes as `null`.
 
 ## Go
 
