@@ -76,6 +76,19 @@ func TestLinuxOutputStaging(t *testing.T) {
 				assertLinuxEntries(t, dir, leaf)
 			})
 
+			t.Run("symlink_appears", func(t *testing.T) {
+				dir := linuxSharedDir(t)
+				mustLinuxFS(t, os.WriteFile(filepath.Join(dir, "other"), []byte("keep"), 0o600))
+				err := writeLinuxOutput(mode, dir, leaf, writeFileOpts{}, func(io.Writer) error {
+					return os.Symlink("other", filepath.Join(dir, leaf))
+				})
+				if err == nil || errors.Is(err, errOverwriteRefused) {
+					t.Fatalf("expected symlink refusal, got %v", err)
+				}
+				assertLinuxContents(t, filepath.Join(dir, leaf), "keep")
+				assertLinuxEntries(t, dir, "other", leaf)
+			})
+
 			t.Run("callback_fails", func(t *testing.T) {
 				dir := linuxSharedDir(t)
 				failure := errors.New("transfer interrupted")
@@ -91,6 +104,22 @@ func TestLinuxOutputStaging(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestLinuxRechecksProtectedParentBeforePublish(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	mustLinuxFS(t, os.Symlink(other, alias))
+	opts := writeFileOpts{protectedPaths: protectedStorePaths("file", filepath.Join(alias, "store"))}
+	err := writeFileAtomic(filepath.Join(dir, "store.lock"), opts, func(io.Writer) error {
+		mustLinuxFS(t, os.Remove(alias))
+		return os.Symlink(dir, alias)
+	})
+	var usage usageError
+	if !errors.As(err, &usage) {
+		t.Fatalf("expected protected lock refusal, got %v", err)
+	}
+	assertLinuxEntries(t, dir)
 }
 
 func TestLinuxOutputProtectsStore(t *testing.T) {
@@ -189,8 +218,8 @@ func TestLinuxOutputRejectsInRootRelativeSymlinks(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			for _, path := range []string{"alias/new", "real/leaf-alias"} {
 				err := writeLinuxOutput(mode, filepath.Dir(path), filepath.Base(path), writeFileOpts{}, func(io.Writer) error { return nil })
-				if err == nil {
-					t.Errorf("wrote through symlink %q", path)
+				if err == nil || errors.Is(err, errOverwriteRefused) {
+					t.Errorf("expected symlink refusal for %q, got %v", path, err)
 				}
 			}
 		})
