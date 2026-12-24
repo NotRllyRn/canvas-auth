@@ -4,10 +4,10 @@ Use Canvas LMS from your terminal, Go app, or CI job. Sign in through your schoo
 
 ## Quick start
 
-On macOS or Linux, use Go 1.25+ with [Go’s bin directory on your PATH](docs/guide.md#install-the-cli). Or [download the CLI](docs/guide.md#install-without-go) and skip the first line.
+On macOS or Linux, use [Homebrew](https://brew.sh/). To skip the first line, [install with Go](docs/guide.md#install-with-go) or [download the CLI](docs/guide.md#install-without-go).
 
 ```sh
-go install github.com/NotRllyRn/canvas-auth/cmd/canvas-auth@latest
+brew install NotRllyRn/tap/canvas-auth
 canvas-auth login --domain canvas.example.edu
 canvas-auth api /api/v1/courses --all
 ```

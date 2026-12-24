@@ -4,6 +4,18 @@
 
 ## Install the CLI
 
+### Homebrew
+
+On macOS or Linux, install the prebuilt CLI from the [Homebrew tap](https://github.com/NotRllyRn/homebrew-tap).
+
+```sh
+brew install NotRllyRn/tap/canvas-auth
+```
+
+Update with `brew upgrade canvas-auth`. Remove with `brew uninstall canvas-auth`. Uninstalling keeps your saved Canvas credentials.
+
+### Install with Go
+
 With Go 1.25 or later, install from any directory.
 
 ```sh
@@ -18,13 +30,13 @@ go_bin=$(go env GOBIN)
 export PATH="${go_bin:-$(go env GOPATH)/bin}:$PATH"
 ```
 
-## Install without Go
+### Install without Go
 
 Pick the [release binary](https://github.com/NotRllyRn/canvas-auth/releases/latest) for your OS and CPU. Choose `darwin-arm64` for Apple silicon or `linux-amd64` for a typical x64 Linux runner. Verify the SHA-256 digest before installing.
 
 - **macOS and Linux** — Rename the file to `canvas-auth`, run `chmod +x canvas-auth`, and move it to a directory on your `PATH`.
 - **Windows** — Keep the `.exe` extension. Use `canvas-auth.exe` with environment credentials. [Local login and CLI downloads are unavailable](ci.md#platform-limits).
-- **BSD** — Use the [Go install instructions](#install-the-cli). Releases have no BSD binaries.
+- **BSD** — Use the [Go install instructions](#install-with-go). Releases have no BSD binaries.
 
 ## Sign in and check access
 
