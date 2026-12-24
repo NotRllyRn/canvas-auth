@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -16,6 +17,24 @@ const (
 	SubmissionOnlineTextEntry = "online_text_entry"
 	SubmissionOnlineURL       = "online_url"
 )
+
+// Submission represents a Canvas assignment submission.
+type Submission struct {
+	ID             int64      `json:"id"`
+	AssignmentID   int64      `json:"assignment_id,omitempty"`
+	UserID         int64      `json:"user_id,omitempty"`
+	Attempt        int        `json:"attempt,omitempty"`
+	WorkflowState  string     `json:"workflow_state,omitempty"`
+	SubmissionType string     `json:"submission_type,omitempty"`
+	Score          *float64   `json:"score,omitempty"`
+	Grade          string     `json:"grade,omitempty"`
+	SubmittedAt    *time.Time `json:"submitted_at,omitempty"`
+	Late           bool       `json:"late,omitempty"`
+	Missing        bool       `json:"missing,omitempty"`
+	Body           string     `json:"body,omitempty"`
+	URL            string     `json:"url,omitempty"`
+	Attachments    []File     `json:"attachments,omitempty"`
+}
 
 // SubmitRequest configures SubmitAssignment.
 type SubmitRequest struct {

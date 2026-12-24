@@ -266,10 +266,12 @@ func (a *app) cmdStatus(ctx context.Context, g globalOpts, args []string) error 
 		return err
 	}
 	out := map[string]any{"source": source}
-	var user canvasauth.User
+	var user struct {
+		ID   int64
+		Name string
+	}
 	if verify || check {
-		user, err = client.WhoAmI(ctx)
-		if err != nil {
+		if err := client.GetJSON(ctx, "/api/v1/users/self", nil, &user); err != nil {
 			return err
 		}
 		if user.ID <= 0 {
@@ -387,19 +389,6 @@ func (a *app) cmdToken(ctx context.Context, g globalOpts, args []string) error {
 	}
 	_, err = fmt.Fprintln(a.stdout, snap.AccessToken)
 	return err
-}
-
-func (a *app) cmdWhoAmI(ctx context.Context, g globalOpts, args []string) error {
-	fs := flag.NewFlagSet("whoami", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	pos, _, err := parseSubcommandFlags(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return usageError{msg: "whoami takes no positional arguments"}
-	}
-	return a.cmdAPI(ctx, g, []string{"/api/v1/users/self"})
 }
 
 func isValidHTTPMethod(m string) bool {
@@ -580,133 +569,6 @@ func (a *app) writeCompactJSON(v any) error {
 	enc := json.NewEncoder(a.stdout)
 	enc.SetEscapeHTML(false)
 	return enc.Encode(v)
-}
-
-// List shortcuts return one array. Keep the original JSON objects so new Canvas
-// fields and include[] expansions survive without changing the Go resource types.
-func (a *app) writeList(ctx context.Context, g globalOpts, path string, query url.Values) error {
-	client, _, _, _, _, err := a.openClient(g)
-	if err != nil {
-		return err
-	}
-	for key, values := range query {
-		query[key] = slices.DeleteFunc(values, func(s string) bool { return s == "" })
-	}
-	items, err := canvasauth.Paginate[json.RawMessage](ctx, client, path, query)
-	if err != nil {
-		return err
-	}
-	if items == nil {
-		items = []json.RawMessage{}
-	}
-	return a.writeCompactJSON(items)
-}
-
-func (a *app) cmdCourses(ctx context.Context, g globalOpts, args []string) error {
-	fs := flag.NewFlagSet("courses", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	var state string
-	var includes stringSliceFlag
-	fs.StringVar(&state, "state", "active", "enrollment_state filter (active, completed, or empty for all)")
-	fs.Var(&includes, "include", "include[] fields (repeatable)")
-	pos, _, err := parseSubcommandFlags(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return usageError{msg: "courses takes no positional arguments"}
-	}
-	return a.writeList(ctx, g, "/api/v1/courses", url.Values{
-		"enrollment_state": {state},
-		"include[]":        includes,
-	})
-}
-
-func (a *app) cmdAssignments(ctx context.Context, g globalOpts, args []string) error {
-	fs := flag.NewFlagSet("assignments", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	var courseID int64
-	var bucket, orderBy string
-	var includes stringSliceFlag
-	fs.Int64Var(&courseID, "course", 0, "Canvas course ID")
-	fs.StringVar(&bucket, "bucket", "", "assignment bucket filter (upcoming, undated, overdue, future)")
-	fs.StringVar(&orderBy, "order-by", "", "order_by field (due_at, position, name)")
-	fs.Var(&includes, "include", "include[] fields (repeatable)")
-	pos, setFlags, err := parseSubcommandFlags(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return usageError{msg: "assignments takes no positional arguments"}
-	}
-	courseID, err = a.resolveCourseID(courseID, setFlags["course"])
-	if err != nil {
-		return err
-	}
-	if courseID <= 0 {
-		return usageError{msg: "assignments requires --course <id> (or CANVAS_COURSE_ID)"}
-	}
-	return a.writeList(ctx, g, fmt.Sprintf("/api/v1/courses/%d/assignments", courseID), url.Values{
-		"include[]": includes,
-		"bucket":    {bucket},
-		"order_by":  {orderBy},
-	})
-}
-
-func (a *app) cmdModules(ctx context.Context, g globalOpts, args []string) error {
-	fs := flag.NewFlagSet("modules", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	var courseID int64
-	var includeItems bool
-	fs.Int64Var(&courseID, "course", 0, "Canvas course ID")
-	fs.BoolVar(&includeItems, "items", true, "include module items")
-	pos, setFlags, err := parseSubcommandFlags(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return usageError{msg: "modules takes no positional arguments"}
-	}
-	courseID, err = a.resolveCourseID(courseID, setFlags["course"])
-	if err != nil {
-		return err
-	}
-	if courseID <= 0 {
-		return usageError{msg: "modules requires --course <id> (or CANVAS_COURSE_ID)"}
-	}
-	q := url.Values{}
-	if includeItems {
-		q.Set("include[]", "items")
-	}
-	return a.writeList(ctx, g, fmt.Sprintf("/api/v1/courses/%d/modules", courseID), q)
-}
-
-func (a *app) cmdFiles(ctx context.Context, g globalOpts, args []string) error {
-	fs := flag.NewFlagSet("files", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	var courseID int64
-	var search, sortBy string
-	fs.Int64Var(&courseID, "course", 0, "Canvas course ID")
-	fs.StringVar(&search, "search", "", "search_term filter")
-	fs.StringVar(&sortBy, "sort", "", "sort field")
-	pos, setFlags, err := parseSubcommandFlags(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return usageError{msg: "files takes no positional arguments"}
-	}
-	courseID, err = a.resolveCourseID(courseID, setFlags["course"])
-	if err != nil {
-		return err
-	}
-	if courseID <= 0 {
-		return usageError{msg: "files requires --course <id> (or CANVAS_COURSE_ID)"}
-	}
-	return a.writeList(ctx, g, fmt.Sprintf("/api/v1/courses/%d/files", courseID), url.Values{
-		"search_term": {search},
-		"sort":        {sortBy},
-	})
 }
 
 func (a *app) cmdDownload(ctx context.Context, g globalOpts, args []string) error {

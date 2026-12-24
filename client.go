@@ -424,6 +424,16 @@ func stripCanvasJSONPrefix(data []byte) []byte {
 	return b
 }
 
+// EscapePathSegment validates and escapes a single raw Canvas ID or slug.
+// Reject traversal and separators before escaping, including encoded forms.
+func EscapePathSegment(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.Contains(raw, "/") || hasUnsafePathSegments(raw) {
+		return "", errors.New("canvasauth: invalid path segment")
+	}
+	return url.PathEscape(raw), nil
+}
+
 func validateRelativePath(path string) error {
 	if path == "" {
 		return errors.New("canvasauth: path is required")

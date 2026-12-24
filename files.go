@@ -29,6 +29,19 @@ const (
 	maxZeroLengthReads   = 32
 )
 
+// File represents a Canvas file object.
+type File struct {
+	ID          int64      `json:"id"`
+	FolderID    int64      `json:"folder_id,omitempty"`
+	DisplayName string     `json:"display_name"`
+	Filename    string     `json:"filename,omitempty"`
+	ContentType string     `json:"content-type,omitempty"`
+	URL         string     `json:"url,omitempty"`
+	Size        int64      `json:"size,omitempty"`
+	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	Locked      bool       `json:"locked,omitempty"`
+}
+
 // DownloadMeta describes the completed file stream written by DownloadFile or DownloadURL.
 type DownloadMeta struct {
 	FileID       int64  `json:"file_id,omitempty"`

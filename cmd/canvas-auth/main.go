@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -112,7 +111,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 		}
 	}
 	if strings.TrimSpace(g.baseURL) != "" {
-		norm, err := normalizeHTTPSOrigin(g.baseURL)
+		norm, err := canvasauth.NormalizeHTTPSOrigin(g.baseURL)
 		if err != nil {
 			fmt.Fprintf(a.stderr, "error: invalid --base-url: %v\n", err)
 			return exitUsage
@@ -131,20 +130,10 @@ func (a *app) run(ctx context.Context, args []string) int {
 		err = a.cmdBundle(ctx, g, cmdArgs)
 	case "token":
 		err = a.cmdToken(ctx, g, cmdArgs)
-	case "whoami":
-		err = a.cmdWhoAmI(ctx, g, cmdArgs)
 	case "api":
 		err = a.cmdAPI(ctx, g, cmdArgs)
 	case "graphql":
 		err = a.cmdGraphQL(ctx, g, cmdArgs)
-	case "courses":
-		err = a.cmdCourses(ctx, g, cmdArgs)
-	case "assignments":
-		err = a.cmdAssignments(ctx, g, cmdArgs)
-	case "modules":
-		err = a.cmdModules(ctx, g, cmdArgs)
-	case "files":
-		err = a.cmdFiles(ctx, g, cmdArgs)
 	case "download":
 		err = a.cmdDownload(ctx, g, cmdArgs)
 	case "upload":
@@ -233,36 +222,11 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, map[string
 	return posArgs, setFlags, nil
 }
 
-func normalizeHTTPSOrigin(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !u.IsAbs() || u.Host == "" {
-		return "", errors.New("must be an absolute https:// origin")
-	}
-	if u.User != nil {
-		return "", errors.New("must not contain userinfo")
-	}
-	if !strings.EqualFold(u.Scheme, "https") {
-		return "", errors.New("scheme must be https")
-	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("must be an origin without path, query, or fragment")
-	}
-	for i := 0; i < len(u.Host); i++ {
-		c := u.Host[i]
-		if c <= 0x20 || c >= 0x7f {
-			return "", errors.New("hostname must be ASCII")
-		}
-	}
-	host := strings.ToLower(u.Host)
-	host = strings.TrimSuffix(host, ":443")
-	return "https://" + host, nil
-}
-
 func verifyPinnedOrigin(pinned, actual string) error {
 	if pinned == "" {
 		return nil
 	}
-	normActual, err := normalizeHTTPSOrigin(actual)
+	normActual, err := canvasauth.NormalizeHTTPSOrigin(actual)
 	if err != nil {
 		return fmt.Errorf("session origin is invalid: %w", err)
 	}
@@ -272,7 +236,7 @@ func verifyPinnedOrigin(pinned, actual string) error {
 	return nil
 }
 
-// pinnedOriginStore enforces --base-url before any TokenSource refresh can send credentials
+// pinnedOriginStore enforces --base-url before any token refresh can send credentials
 // to a mismatched Canvas origin.
 type pinnedOriginStore struct {
 	inner  canvasauth.Store
@@ -315,13 +279,8 @@ Commands:
   status            show local info, --verify live, or --check for private CI diagnostics
   bundle            export CANVAS_AUTH_BUNDLE for CI secrets (--out PATH or --unsafe-stdout)
   token             print a valid access token for other tools (requires --unsafe-stdout)
-  whoami            print authenticated Canvas user JSON
-  api               call any Canvas REST endpoint (supports --all pagination)
+  api               call a Canvas REST endpoint, e.g. api GET /api/v1/courses --all
   graphql           execute a /api/graphql query
-  courses           list courses
-  assignments       list assignments for a course
-  modules           list modules for a course
-  files             list files for a course
   download          download a Canvas file atomically
   upload            upload a local file via Canvas 3-step upload
   submit            submit files, text, or a URL to an assignment

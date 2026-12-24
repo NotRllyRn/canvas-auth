@@ -62,62 +62,41 @@ func validateRawPathSemantics(raw string, isWindows bool) (isAbs bool, vol strin
 	return strings.HasPrefix(raw, "/"), "", strings.TrimLeft(raw, "/"), nil
 }
 
-func splitRawPathForOS(raw string, isWindows bool) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
-	if raw == "" || strings.HasSuffix(raw, "/") || (isWindows && strings.HasSuffix(raw, `\`)) {
-		return false, "", nil, "", usageError{msg: "path must name a file"}
-	}
+// Split before cleaning so ".." never bypasses a symlink check and "file/." never names "file".
+func splitRawForOS(raw string, isWindows, wantLeaf bool) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
 	isAbs, vol, rest, err := validateRawPathSemantics(raw, isWindows)
 	if err != nil {
 		return false, "", nil, "", err
 	}
-	rawParts := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '/' || (isWindows && r == '\\')
-	})
-	if len(rawParts) == 0 {
-		return false, "", nil, "", usageError{msg: "path must name a file"}
+	if isWindows {
+		rest = strings.ReplaceAll(rest, `\`, "/")
 	}
-	// Inspect the raw final segment BEFORE skipping "." so "file/." cannot target "file".
-	lastRaw := rawParts[len(rawParts)-1]
-	if lastRaw == "." || lastRaw == ".." {
-		return false, "", nil, "", usageError{msg: "path must name a file"}
-	}
-	for _, p := range rawParts[:len(rawParts)-1] {
-		if p == "" || p == "." {
-			continue
+	if wantLeaf {
+		i := strings.LastIndexByte(rest, '/') + 1
+		rest, leaf = rest[:i], rest[i:]
+		if leaf == "" || leaf == "." || leaf == ".." {
+			return false, "", nil, "", usageError{msg: "path must name a file"}
 		}
-		if p == ".." {
+	}
+	for part := range strings.SplitSeq(rest, "/") {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
 			return false, "", nil, "", usageError{msg: "path must not contain '..' segments"}
 		}
-		dirParts = append(dirParts, p)
+		dirParts = append(dirParts, part)
 	}
-	return isAbs, vol, dirParts, lastRaw, nil
+	return isAbs, vol, dirParts, leaf, nil
 }
 
 func splitRawPath(raw string) (isAbs bool, vol string, dirParts []string, leaf string, err error) {
-	return splitRawPathForOS(raw, runtime.GOOS == "windows")
-}
-
-func splitRawDirForOS(raw string, isWindows bool) (isAbs bool, vol string, dirParts []string, err error) {
-	isAbs, vol, rest, err := validateRawPathSemantics(raw, isWindows)
-	if err != nil {
-		return false, "", nil, err
-	}
-	for _, p := range strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '/' || (isWindows && r == '\\')
-	}) {
-		if p == "" || p == "." {
-			continue
-		}
-		if p == ".." {
-			return false, "", nil, usageError{msg: "directory path must not contain '..' segments"}
-		}
-		dirParts = append(dirParts, p)
-	}
-	return isAbs, vol, dirParts, nil
+	return splitRawForOS(raw, runtime.GOOS == "windows", true)
 }
 
 func splitRawDir(raw string) (isAbs bool, vol string, dirParts []string, err error) {
-	return splitRawDirForOS(raw, runtime.GOOS == "windows")
+	isAbs, vol, dirParts, _, err = splitRawForOS(raw, runtime.GOOS == "windows", false)
+	return
 }
 
 func safeStagingDir(mode os.FileMode, owner, euid uint32) bool {

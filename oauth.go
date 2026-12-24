@@ -694,6 +694,11 @@ func parseAbsoluteURL(raw string, allowHTTP bool) (*url.URL, error) {
 	return u, nil
 }
 
+// NormalizeHTTPSOrigin validates a Canvas HTTPS origin and normalizes host case and port 443.
+func NormalizeHTTPSOrigin(raw string) (string, error) {
+	return normalizeOrigin(raw, false)
+}
+
 func normalizeOrigin(raw string, allowHTTP bool) (string, error) {
 	u, err := parseAbsoluteURL(raw, allowHTTP)
 	if err != nil {
