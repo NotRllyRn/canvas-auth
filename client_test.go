@@ -102,9 +102,13 @@ func TestClientWhilePrefixFixedErrorsAndTypedReads(t *testing.T) {
 
 	// Validate individual user IDs and page slugs before inserting them into a path.
 	for _, bad := range []string{"", "..", ".", "%2e%2e", "a/b", "a%2fb", `a\b`, "a%5Cb", "%xx"} {
-		if err := validatePathSegment(bad, "segment"); err == nil {
+		if _, err := EscapePathSegment(bad); err == nil {
 			t.Fatalf("accepted unsafe path segment %q", bad)
 		}
+	}
+
+	if slug, err := EscapePathSegment(" Week 1?# "); err != nil || slug != "Week%201%3F%23" {
+		t.Fatalf("unexpected escaped slug %q, err=%v", slug, err)
 	}
 
 	// APIError uses fixed status text (never echoes response body, query params, or untrusted request_id in Error()).
@@ -449,15 +453,6 @@ type swapOriginOnRefreshSource struct {
 	after   AuthSnapshot
 }
 
-func (s *swapOriginOnRefreshSource) BaseURL(context.Context) (string, error) {
-	return s.initial.BaseURL, nil
-}
-func (s *swapOriginOnRefreshSource) Token(context.Context) (string, error) {
-	return s.initial.AccessToken, nil
-}
-func (s *swapOriginOnRefreshSource) RefreshAfter401(context.Context, string) (string, error) {
-	return s.after.AccessToken, nil
-}
 func (s *swapOriginOnRefreshSource) Snapshot(context.Context) (AuthSnapshot, error) {
 	return s.initial, nil
 }

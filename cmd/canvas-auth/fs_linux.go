@@ -92,7 +92,8 @@ func unlinkatFlags(dirfd int, path string, flags int) error {
 	return nil
 }
 
-func isProtectedTargetInDirFD(dirfd int, leaf string, protectedPaths []string) bool {
+// Match the parent inode even when the protected file does not exist yet.
+func isProtectedNameInDirFD(dirfd int, leaf string, protectedPaths []string) bool {
 	if len(protectedPaths) == 0 {
 		return false
 	}
@@ -108,15 +109,6 @@ func isProtectedTargetInDirFD(dirfd int, leaf string, protectedPaths []string) b
 					return true
 				}
 			}
-		}
-	}
-	fd, err := syscall.Openat(dirfd, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err == nil {
-		f := os.NewFile(uintptr(fd), leaf)
-		fi, statErr := f.Stat()
-		_ = f.Close()
-		if statErr == nil && isProtectedByFileInfo(fi, protectedPaths) {
-			return true
 		}
 	}
 	return false
@@ -190,7 +182,7 @@ func checkLeafAbsentInDirFD(dirfd int, leaf string, opts writeFileOpts, displayP
 	if err := validateSingleLeaf(leaf); err != nil {
 		return err
 	}
-	if isProtectedByPath(displayPath, opts.protectedPaths) || isProtectedTargetInDirFD(dirfd, leaf, opts.protectedPaths) {
+	if isProtectedByPath(displayPath, opts.protectedPaths) || isProtectedNameInDirFD(dirfd, leaf, opts.protectedPaths) {
 		return usageError{msg: "refusing to overwrite active credentials store file"}
 	}
 	fd, err := syscall.Openat(dirfd, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
@@ -203,7 +195,17 @@ func checkLeafAbsentInDirFD(dirfd int, leaf string, opts writeFileOpts, displayP
 		}
 		return err
 	}
-	_ = syscall.Close(fd)
+	f := os.NewFile(uintptr(fd), leaf)
+	defer f.Close()
+	if len(opts.protectedPaths) > 0 {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if isProtectedByFileInfo(info, opts.protectedPaths) {
+			return usageError{msg: "refusing to overwrite active credentials store file"}
+		}
+	}
 	return fmt.Errorf("refusing to overwrite existing file %q (%w)", displayPath, errOverwriteRefused)
 }
 

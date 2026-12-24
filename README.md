@@ -2,6 +2,8 @@
 
 Use the Canvas LMS API from Go, a terminal, or CI. Sign in through your school once. The client refreshes credentials on demand, with no background service or stored school password.
 
+Upgrading from the resource shortcuts? See the [CLI and Go migration guide](docs/migration.md).
+
 ## Try it locally
 
 From this checkout on Linux, macOS or a supported BSD with Go 1.25+:
@@ -10,7 +12,7 @@ From this checkout on Linux, macOS or a supported BSD with Go 1.25+:
 go build -o bin/canvas-auth ./cmd/canvas-auth
 bin/canvas-auth --local login --domain canvas.example.edu
 bin/canvas-auth --local status --check
-bin/canvas-auth --local courses
+bin/canvas-auth --local api GET /api/v1/courses --query enrollment_state=active --all
 ```
 
 Replace the example domain. Sign in at the printed link and paste the full callback URL into the terminal, even if the browser shows a 404. Keep it private. `--local` selects a profile outside the checkout. Omit it for the default profile.

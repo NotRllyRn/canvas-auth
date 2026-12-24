@@ -41,32 +41,32 @@ func TestSplitRawPathValidation(t *testing.T) {
 
 	// Rejects terminal ".", "..", trailing slashes, and any ".." traversal on POSIX.
 	for _, bad := range []string{"", ".", "..", "file/.", "file/..", "dir/", "../file", "a/../b", "/tmp/sym/../file"} {
-		if _, _, _, _, err := splitRawPathForOS(bad, false); err == nil {
+		if _, _, _, _, err := splitRawForOS(bad, false, true); err == nil {
 			t.Fatalf("expected POSIX splitRawPath(%q) to fail", bad)
 		}
 	}
-	isAbs, _, dirs, leaf, err := splitRawPathForOS("/tmp/sub/file.txt", false)
+	isAbs, _, dirs, leaf, err := splitRawForOS("/tmp/sub/file.txt", false, true)
 	if err != nil || !isAbs || len(dirs) != 2 || dirs[0] != "tmp" || dirs[1] != "sub" || leaf != "file.txt" {
 		t.Fatalf("unexpected POSIX split: abs=%v dirs=%v leaf=%q err=%v", isAbs, dirs, leaf, err)
 	}
 
 	// Rejects Windows drive-relative ("C:foo"), root-relative ("\foo"), UNC, and ".." paths.
 	for _, bad := range []string{`C:\dir\`, `C:foo`, `c:dir\file.txt`, `\foo\bar`, `/foo/bar`, `\\srv\share\f`, `C:\dir\..`, `C:\dir\.`, `C:\a\..\b`} {
-		if _, _, _, _, err := splitRawPathForOS(bad, true); err == nil {
+		if _, _, _, _, err := splitRawForOS(bad, true, true); err == nil {
 			t.Fatalf("expected Windows splitRawPath(%q) to fail", bad)
 		}
 	}
-	isAbs, vol, dirs, leaf, err := splitRawPathForOS(`C:\work\hw.pdf`, true)
+	isAbs, vol, dirs, leaf, err := splitRawForOS(`C:\work\hw.pdf`, true, true)
 	if err != nil || !isAbs || vol != "C:" || len(dirs) != 1 || dirs[0] != "work" || leaf != "hw.pdf" {
 		t.Fatalf("unexpected Windows split: abs=%v vol=%q dirs=%v leaf=%q err=%v", isAbs, vol, dirs, leaf, err)
 	}
 	for _, bad := range []string{"", "../dir", "dir/../", "dir/.."} {
-		if _, _, _, err := splitRawDirForOS(bad, false); err == nil {
+		if _, _, _, _, err := splitRawForOS(bad, false, false); err == nil {
 			t.Fatalf("directory accepted %q", bad)
 		}
 	}
 	for dir, want := range map[string]string{".": "", "/": "", "dir/./": "dir", "/dir//": "dir"} {
-		abs, _, parts, err := splitRawDirForOS(dir, false)
+		abs, _, parts, _, err := splitRawForOS(dir, false, false)
 		if err != nil || abs != strings.HasPrefix(dir, "/") || strings.Join(parts, "/") != want {
 			t.Fatalf("directory %q: abs=%v, parts=%q, err=%v", dir, abs, parts, err)
 		}

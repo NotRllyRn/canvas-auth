@@ -37,7 +37,7 @@ func newFileTestCookieJar(t *testing.T, baseURL string, cookie *http.Cookie) *co
 func checkFileTestCanvasCookie(t *testing.T, r *http.Request) {
 	t.Helper()
 	if got := r.Header.Get("Cookie"); got != "canvas_session=canvas-cookie" {
-		t.Errorf("Canvas %s: Cookie = %q, want Canvas session cookie", r.URL.Path, got)
+		t.Errorf("Canvas request to %s missing the expected session cookie", r.URL.Path)
 	}
 }
 
@@ -45,7 +45,7 @@ func checkFileTestStorageHeaders(t *testing.T, r *http.Request) {
 	t.Helper()
 	for _, name := range []string{"Authorization", "Cookie", "Referer"} {
 		if values := r.Header.Values(name); len(values) != 0 {
-			t.Errorf("credential-free request %s contained %s: %q", r.URL.Path, name, values)
+			t.Errorf("credential-free request %s contained %s", r.URL.Path, name)
 		}
 	}
 }
