@@ -46,6 +46,7 @@ func TestTokenSourceSingleFlightAndCrossProcessRecheck(t *testing.T) {
 			BaseURL:      srv.URL,
 			ClientID:     "cid",
 			ClientSecret: "csec",
+			UserID:       7,
 			Token: Token{
 				AccessToken:  "stale-tok",
 				RefreshToken: "orig-ref",
@@ -70,13 +71,13 @@ func TestTokenSourceSingleFlightAndCrossProcessRecheck(t *testing.T) {
 	}
 
 	const callers = 20
-	results := make([]string, callers)
+	results := make([]AuthSnapshot, callers)
 	var wg sync.WaitGroup
 	for i := range callers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			tok, err := ts.Token(context.Background())
+			tok, err := ts.Snapshot(context.Background())
 			if err != nil {
 				t.Errorf("caller %d: %v", idx, err)
 				return
@@ -89,15 +90,15 @@ func TestTokenSourceSingleFlightAndCrossProcessRecheck(t *testing.T) {
 	if got := refreshCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 refresh call, got %d", got)
 	}
-	for i, tok := range results {
-		if tok != "fresh-tok-1" {
-			t.Fatalf("caller %d got %q, want fresh-tok-1", i, tok)
+	for i, snap := range results {
+		if snap != results[0] || snap.BaseURL != srv.URL || snap.ClientID != "cid" || snap.UserID != 7 || snap.GrantID == "" || snap.AccessToken != "fresh-tok-1" {
+			t.Fatalf("caller %d got an inconsistent refreshed snapshot", i)
 		}
 	}
 
-	tok, err := ts.RefreshAfter401(context.Background(), "stale-tok")
-	if err != nil || tok != "fresh-tok-1" {
-		t.Fatalf("expected cached fresh-tok-1, got %q (err=%v)", tok, err)
+	tok, err := ts.RefreshSnapshotAfter401(context.Background(), "stale-tok")
+	if err != nil || tok != results[0] {
+		t.Fatalf("cached snapshot changed: %v", err)
 	}
 	if got := refreshCalls.Load(); got != 1 {
 		t.Fatalf("expected still 1 refresh call, got %d", got)
@@ -111,9 +112,9 @@ func TestTokenSourceSingleFlightAndCrossProcessRecheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTokenSource 2: %v", err)
 	}
-	tok2, err := ts2.RefreshAfter401(context.Background(), "stale-tok")
-	if err != nil || tok2 != "fresh-tok-1" {
-		t.Fatalf("ts2 got %q (err=%v), want fresh-tok-1", tok2, err)
+	tok2, err := ts2.RefreshSnapshotAfter401(context.Background(), "stale-tok")
+	if err != nil || tok2 != results[0] {
+		t.Fatalf("snapshot changed across sources: %v", err)
 	}
 	if got := refreshCalls.Load(); got != 1 {
 		t.Fatalf("ts2 should have reused disk token without refresh, got %d calls", got)
@@ -144,15 +145,15 @@ func TestTokenSourceColdReadOnlyAndClearStore(t *testing.T) {
 		t.Fatalf("NewTokenSource: %v", err)
 	}
 
-	// Cold Token() must NOT require Store.Update when stored session is valid.
-	tok, err := ts.Token(context.Background())
-	if err != nil || tok != "ro-valid-tok" {
-		t.Fatalf("cold read-only Token: got %q, err=%v", tok, err)
+	// Cold Snapshot() must NOT require Store.Update when stored session is valid.
+	tok, err := ts.Snapshot(context.Background())
+	if err != nil || tok.AccessToken != "ro-valid-tok" {
+		t.Fatalf("cold read-only Snapshot: got %q, err=%v", tok.AccessToken, err)
 	}
 
 	// Clearing the store must immediately stop returning old credentials.
 	roStore.sess = Session{}
-	if _, err := ts.Token(context.Background()); !errors.Is(err, ErrNotLoggedIn) {
+	if _, err := ts.Snapshot(context.Background()); !errors.Is(err, ErrNotLoggedIn) {
 		t.Fatalf("expected ErrNotLoggedIn after store clear, got %v", err)
 	}
 }
@@ -196,14 +197,14 @@ func TestTokenSourcePersistenceFailureRetainsRotation(t *testing.T) {
 	}
 
 	// First call refreshes over network but fails on store commit -> returns error AND retains rotation.
-	if _, err := ts.Token(context.Background()); err == nil {
+	if _, err := ts.Snapshot(context.Background()); err == nil {
 		t.Fatal("expected persistence error on first commit")
 	}
 
 	// Second call commits the retained rotation WITHOUT re-calling the OAuth server with old-ref.
-	tok, err := ts.Token(context.Background())
-	if err != nil || tok != "new-acc" {
-		t.Fatalf("expected new-acc after retry commit, got %q (err=%v)", tok, err)
+	tok, err := ts.Snapshot(context.Background())
+	if err != nil || tok.AccessToken != "new-acc" {
+		t.Fatalf("expected new-acc after retry commit, got %q (err=%v)", tok.AccessToken, err)
 	}
 	if got := refreshCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 network refresh total, got %d", got)
@@ -274,7 +275,7 @@ func TestTokenSourceChainedFailedPersistRetainsDurablePredecessor(t *testing.T) 
 	}
 
 	// 1) A -> B succeeds over network, fails commit. Disk still holds ref-A.
-	if _, err := ts.Token(context.Background()); err == nil {
+	if _, err := ts.Snapshot(context.Background()); err == nil {
 		t.Fatal("expected first commit failure")
 	}
 
@@ -284,14 +285,14 @@ func TestTokenSourceChainedFailedPersistRetainsDurablePredecessor(t *testing.T) 
 	nowMu.Unlock()
 
 	// 2) B -> C succeeds over network, fails commit. Disk STILL holds ref-A.
-	if _, err := ts.Token(context.Background()); err == nil {
+	if _, err := ts.Snapshot(context.Background()); err == nil {
 		t.Fatal("expected second commit failure")
 	}
 
 	// 3) Third attempt commits C against disk ref-A without making a 3rd network call.
-	tok, err := ts.Token(context.Background())
-	if err != nil || tok != "acc-C" {
-		t.Fatalf("expected acc-C committed, got %q (err=%v)", tok, err)
+	tok, err := ts.Snapshot(context.Background())
+	if err != nil || tok.AccessToken != "acc-C" {
+		t.Fatalf("expected acc-C committed, got %q (err=%v)", tok.AccessToken, err)
 	}
 	if step.Load() != 2 {
 		t.Fatalf("expected 2 network refreshes total, got %d", step.Load())
@@ -341,7 +342,7 @@ func TestPendingRotationDoesNotClobberNewerAccessTokenWhenRefreshUnchanged(t *te
 		OAuth: &OAuthClient{HTTPClient: srv.Client(), Now: func() time.Time { return now }},
 		Now:   func() time.Time { return now },
 	})
-	if _, err := ts1.Token(context.Background()); err == nil {
+	if _, err := ts1.Snapshot(context.Background()); err == nil {
 		t.Fatal("expected ts1 first persist failure")
 	}
 
@@ -351,15 +352,15 @@ func TestPendingRotationDoesNotClobberNewerAccessTokenWhenRefreshUnchanged(t *te
 		OAuth: &OAuthClient{HTTPClient: srv.Client(), Now: func() time.Time { return now }},
 		Now:   func() time.Time { return now },
 	})
-	tok2, err := ts2.Token(context.Background())
-	if err != nil || tok2 != "acc-v2" {
-		t.Fatalf("ts2 got %q (err=%v), want acc-v2", tok2, err)
+	tok2, err := ts2.Snapshot(context.Background())
+	if err != nil || tok2.AccessToken != "acc-v2" {
+		t.Fatalf("ts2 got %q (err=%v), want acc-v2", tok2.AccessToken, err)
 	}
 
 	// Source 1 retries: must adopt newer acc-v2 from disk, NOT clobber it with older pending acc-v1!
-	tok1, err := ts1.Token(context.Background())
-	if err != nil || tok1 != "acc-v2" {
-		t.Fatalf("ts1 clobbered newer token: got %q (err=%v), want acc-v2", tok1, err)
+	tok1, err := ts1.Snapshot(context.Background())
+	if err != nil || tok1.AccessToken != "acc-v2" {
+		t.Fatalf("ts1 clobbered newer token: got %q (err=%v), want acc-v2", tok1.AccessToken, err)
 	}
 	onDisk, err := realStore.Load(context.Background())
 	if err != nil || onDisk.Token.AccessToken != "acc-v2" {
@@ -395,7 +396,7 @@ func TestSameOriginRejectsUnicodeKelvinSpoofAndNilURLClosesBody(t *testing.T) {
 	}
 }
 
-func TestRefreshAfter401JoiningFlightNeverReturnsRejectedToken(t *testing.T) {
+func TestRefreshSnapshotAfter401JoiningFlightNeverReturnsRejectedToken(t *testing.T) {
 	t.Parallel()
 
 	var refreshCalls atomic.Int32
@@ -441,12 +442,12 @@ func TestRefreshAfter401JoiningFlightNeverReturnsRejectedToken(t *testing.T) {
 	}()
 	<-enteredUpdate
 
-	// Concurrent RefreshAfter401 joins that flight while it is running.
+	// Concurrent RefreshSnapshotAfter401 joins that flight while it is running.
 	res401 := make(chan string, 1)
 	err401 := make(chan error, 1)
 	go func() {
-		tok, err := ts.RefreshAfter401(context.Background(), "rejected-tok")
-		res401 <- tok
+		tok, err := ts.RefreshSnapshotAfter401(context.Background(), "rejected-tok")
+		res401 <- tok.AccessToken
 		err401 <- err
 	}()
 	time.Sleep(15 * time.Millisecond)
@@ -454,10 +455,10 @@ func TestRefreshAfter401JoiningFlightNeverReturnsRejectedToken(t *testing.T) {
 
 	<-normalDone
 	if err := <-err401; err != nil {
-		t.Fatalf("RefreshAfter401 error: %v", err)
+		t.Fatalf("RefreshSnapshotAfter401 error: %v", err)
 	}
 	if got := <-res401; got != "rotated-after-401" {
-		t.Fatalf("RefreshAfter401 returned %q, want rotated-after-401", got)
+		t.Fatalf("RefreshSnapshotAfter401 returned %q, want rotated-after-401", got)
 	}
 	if refreshCalls.Load() != 1 {
 		t.Fatalf("expected 1 refresh call, got %d", refreshCalls.Load())
@@ -506,7 +507,7 @@ func TestTokenSourceCallerCancellationDoesNotAbortPeers(t *testing.T) {
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	err1Ch := make(chan error, 1)
 	go func() {
-		_, err := ts.Token(ctx1)
+		_, err := ts.Snapshot(ctx1)
 		err1Ch <- err
 	}()
 
@@ -515,8 +516,8 @@ func TestTokenSourceCallerCancellationDoesNotAbortPeers(t *testing.T) {
 	tok2Ch := make(chan string, 1)
 	err2Ch := make(chan error, 1)
 	go func() {
-		tok, err := ts.Token(context.Background())
-		tok2Ch <- tok
+		tok, err := ts.Snapshot(context.Background())
+		tok2Ch <- tok.AccessToken
 		err2Ch <- err
 	}()
 

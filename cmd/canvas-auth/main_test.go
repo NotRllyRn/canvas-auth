@@ -24,6 +24,18 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestPinnedOriginValidation(t *testing.T) {
+	const pin = "https://canvas.example.edu"
+	if err := verifyPinnedOrigin(pin, " https://CANVAS.example.edu:443/ "); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"http://canvas.example.edu", "https://canvas.example.edu:444", "https://canvas.éxample.edu", "https://user@canvas.example.edu", pin + "/other", pin + "?query", pin + "#fragment"} {
+		if err := verifyPinnedOrigin(pin, raw); err == nil {
+			t.Errorf("accepted invalid or mismatched origin %q", raw)
+		}
+	}
+}
+
 func TestSplitRawPathValidation(t *testing.T) {
 	t.Parallel()
 
@@ -48,6 +60,17 @@ func TestSplitRawPathValidation(t *testing.T) {
 	if err != nil || !isAbs || vol != "C:" || len(dirs) != 1 || dirs[0] != "work" || leaf != "hw.pdf" {
 		t.Fatalf("unexpected Windows split: abs=%v vol=%q dirs=%v leaf=%q err=%v", isAbs, vol, dirs, leaf, err)
 	}
+	for _, bad := range []string{"", "../dir", "dir/../", "dir/.."} {
+		if _, _, _, err := splitRawDirForOS(bad, false); err == nil {
+			t.Fatalf("directory accepted %q", bad)
+		}
+	}
+	for dir, want := range map[string]string{".": "", "/": "", "dir/./": "dir", "/dir//": "dir"} {
+		abs, _, parts, err := splitRawDirForOS(dir, false)
+		if err != nil || abs != strings.HasPrefix(dir, "/") || strings.Join(parts, "/") != want {
+			t.Fatalf("directory %q: abs=%v, parts=%q, err=%v", dir, abs, parts, err)
+		}
+	}
 }
 
 // TestCLIEnvStoreEndToEnd exercises portable EnvStore CLI flows supported on all platforms
@@ -69,30 +92,30 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 		body  string
 	}{
 		{
-			args: []string{"whoami"},
+			args: []string{"api", "GET", "/api/v1/users/self"},
 			path: "/api/v1/users/self",
 			body: `{"id":7,"name":"Ada","pronouns":"she/her","extra":` + deepJSON + "}",
 		},
 		{
-			args:  []string{"courses", "--state", "completed", "--include", "total_scores", "--include", "term"},
+			args:  []string{"api", "GET", "/api/v1/courses", "--all", "--query", "enrollment_state=completed", "--query", "include[]=total_scores", "--query", "include[]=term"},
 			path:  "/api/v1/courses",
 			query: url.Values{"enrollment_state": {"completed"}, "include[]": {"total_scores", "term"}},
 			body:  "[" + firstCourse + "," + secondCourse + "]",
 		},
 		{
-			args:  []string{"assignments", "--course", "10", "--bucket", "upcoming", "--order-by", "due_at", "--include", "submission"},
+			args:  []string{"api", "GET", "/api/v1/courses/10/assignments", "--all", "--query", "bucket=upcoming", "--query", "order_by=due_at", "--query", "include[]=submission"},
 			path:  "/api/v1/courses/10/assignments",
 			query: url.Values{"bucket": {"upcoming"}, "order_by": {"due_at"}, "include[]": {"submission"}},
 			body:  `[{"id":20,"name":"Homework","submission":{"id":9007199254740993,"score":0,"late":false}}]`,
 		},
 		{
-			args:  []string{"modules", "--course", "10"},
+			args:  []string{"api", "GET", "/api/v1/courses/10/modules", "--all", "--query", "include[]=items"},
 			path:  "/api/v1/courses/10/modules",
 			query: url.Values{"include[]": {"items"}},
 			body:  `[{"id":30,"name":"Week 1","prerequisite_module_ids":[5],"items":[{"id":40,"title":"Reading","type":"Page","completion_requirement":{"type":"must_view","completed":false}}]}]`,
 		},
 		{
-			args:  []string{"files", "--course", "10", "--search", "week 1", "--sort", "name"},
+			args:  []string{"api", "GET", "/api/v1/courses/10/files", "--all", "--query", "search_term=week 1", "--query", "sort=name"},
 			path:  "/api/v1/courses/10/files",
 			query: url.Values{"search_term": {"week 1"}, "sort": {"name"}},
 			body:  `[{"id":50,"display_name":"Week 1.pdf","locked":false,"hidden_for_user":true}]`,
@@ -214,7 +237,7 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 
 	t.Run("resource JSON", func(t *testing.T) {
 		for _, resource := range resources {
-			t.Run(resource.args[0], func(t *testing.T) {
+			t.Run(resource.path, func(t *testing.T) {
 				a, out, stderr := makeApp(strings.NewReader(""))
 				if code := a.run(context.Background(), resource.args); code != exitOK {
 					t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
@@ -235,7 +258,11 @@ func TestCLIEnvStoreEndToEnd(t *testing.T) {
 					}
 					return value
 				}
-				if !reflect.DeepEqual(decode(out.String()), decode(resource.body)) {
+				got := out.String()
+				if strings.HasPrefix(resource.body, "[") {
+					got = "[" + strings.ReplaceAll(strings.TrimSuffix(got, "\n"), "\n", ",") + "]"
+				}
+				if !reflect.DeepEqual(decode(got), decode(resource.body)) {
 					t.Errorf("got %s\nwant %s", out.String(), resource.body)
 				}
 			})
@@ -547,7 +574,7 @@ func TestCLIFileStoreAndLocalFilesEndToEnd(t *testing.T) {
 		t.Fatalf("unauthenticated status exit=%d, want %d", code, exitAuth)
 	}
 	a, _, _ = makeApp(strings.NewReader(""))
-	if code := a.run(context.Background(), []string{"courses", "--bogus-flag"}); code != exitUsage {
+	if code := a.run(context.Background(), []string{"api", "--bogus-flag"}); code != exitUsage {
 		t.Fatalf("unknown flag exit=%d, want %d", code, exitUsage)
 	}
 
@@ -693,11 +720,11 @@ func TestCLIFileStoreAndLocalFilesEndToEnd(t *testing.T) {
 		t.Fatalf("seed expired store: %v", err)
 	}
 	beforeExchanges = tokenExchanges.Load()
-	for _, sub := range [][]string{{"token", "--unsafe-stdout"}, {"whoami"}, {"courses"}, {"status", "--check"}} {
+	for _, sub := range [][]string{{"token", "--unsafe-stdout"}, {"api", "GET", "/api/v1/users/self"}, {"api", "GET", "/api/v1/courses", "--all"}, {"token", "--refresh", "--unsafe-stdout"}, {"status", "--check"}} {
 		args := append([]string{"--store", expiredStorePath, "--base-url", "https://wrong.example.edu"}, sub...)
-		a, _, errBuf = makeApp(strings.NewReader(""))
-		if code := a.run(context.Background(), args); code != exitRuntime {
-			t.Fatalf("expired mismatched --base-url %v exit=%d, want %d", sub, code, exitRuntime)
+		a, out, errBuf := makeApp(strings.NewReader(""))
+		if code := a.run(context.Background(), args); code != exitRuntime || out.Len() != 0 {
+			t.Fatalf("expired mismatched --base-url %v exit=%d, stdout=%d bytes, want %d and no output", sub, code, out.Len(), exitRuntime)
 		}
 		if strings.Contains(errBuf.String(), canvasSrv.URL) || strings.Contains(errBuf.String(), "wrong.example.edu") {
 			t.Fatalf("origin mismatch exposed an origin on %v", sub)
@@ -722,8 +749,8 @@ func TestCLIFileStoreAndLocalFilesEndToEnd(t *testing.T) {
 		t.Fatalf("seed access-only store: %v", err)
 	}
 	a, _, _ = makeApp(strings.NewReader(""))
-	if code := a.run(context.Background(), []string{"--store", accessOnlyStore, "whoami"}); code != exitAuth {
-		t.Fatalf("expired access-only whoami exit=%d, want %d", code, exitAuth)
+	if code := a.run(context.Background(), []string{"--store", accessOnlyStore, "api", "GET", "/api/v1/users/self"}); code != exitAuth {
+		t.Fatalf("expired access-only GET exit=%d, want %d", code, exitAuth)
 	}
 
 	// 8) Atomic download: single metadata call on --dir, refuses overwrite, rejects unsafe remote filename.

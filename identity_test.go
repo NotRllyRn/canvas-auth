@@ -83,7 +83,7 @@ func TestClientIdentityBlocksWrongOriginRefresh(t *testing.T) {
 				}
 			}
 			client := newIdentityTestClient(t, store, canvas, pinned)
-			if _, err := client.WhoAmI(ctx); err == nil {
+			if err := client.GetJSON(ctx, "/api/v1/users/self", nil, nil); err == nil {
 				t.Error("request accepted a session from another origin")
 			}
 			if got := apiHits.Load(); got != wantAPIHits {
@@ -96,13 +96,43 @@ func TestClientIdentityBlocksWrongOriginRefresh(t *testing.T) {
 	}
 }
 
+func TestGetJSONRejectsAccountChangeBeforeRetry(t *testing.T) {
+	var hits atomic.Int32
+	store := NewMemoryStore(Session{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if err := store.Update(r.Context(), func(s *Session) error {
+			s.UserID, s.Token.AccessToken = 2, "replacement"
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	if err := store.Update(ctx, func(s *Session) error {
+		*s = Session{BaseURL: srv.URL, ClientID: "client", UserID: 1, Token: Token{AccessToken: "initial", RefreshToken: "refresh"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client := newIdentityTestClient(t, store, srv, srv.URL)
+	if err := client.GetJSON(ctx, "/api/v1/users/self", nil, nil); err == nil || hits.Load() != 1 {
+		t.Fatalf("account changed before retry: err=%v, requests=%d, want an error after one request", err, hits.Load())
+	}
+}
+
 func TestClientIdentityAcrossPages(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		users     []int64
+		newGrant  bool
 		wantPages int
 		wantErr   bool
 	}{
+		{name: "reject changed grant with omitted ID", users: []int64{0}, newGrant: true, wantPages: 1, wantErr: true},
 		{name: "reject user switch", users: []int64{2}, wantPages: 1, wantErr: true},
 		{name: "allow same user access token rotation", users: []int64{1}, wantPages: 2},
 		{name: "reject user switch after omitted ID", users: []int64{0, 2}, wantPages: 2, wantErr: true},
@@ -143,6 +173,9 @@ func TestClientIdentityAcrossPages(t *testing.T) {
 				if pages <= len(tc.users) {
 					if err := store.Update(ctx, func(s *Session) error {
 						s.UserID = tc.users[pages-1]
+						if tc.newGrant {
+							s.GrantID = "other"
+						}
 						s.Token.AccessToken = "rotated"
 						return nil
 					}); err != nil {
@@ -178,7 +211,7 @@ func TestClientIdentityRejectsConflictingRefreshUser(t *testing.T) {
 	}
 	store := NewMemoryStore(initial)
 	client := newIdentityTestClient(t, store, canvas, "")
-	if _, err := client.WhoAmI(ctx); err == nil {
+	if err := client.GetJSON(ctx, "/api/v1/users/self", nil, nil); err == nil {
 		t.Error("request accepted a conflicting refresh user")
 	}
 	if got := oauthPosts.Load(); got != 1 {

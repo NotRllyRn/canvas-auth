@@ -11,12 +11,44 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func newFileTestCookieJar(t *testing.T, baseURL string, cookie *http.Cookie) *cookiejar.Jar {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar.SetCookies(u, []*http.Cookie{cookie})
+	return jar
+}
+
+func checkFileTestCanvasCookie(t *testing.T, r *http.Request) {
+	t.Helper()
+	if got := r.Header.Get("Cookie"); got != "canvas_session=canvas-cookie" {
+		t.Errorf("Canvas %s: Cookie = %q, want Canvas session cookie", r.URL.Path, got)
+	}
+}
+
+func checkFileTestStorageHeaders(t *testing.T, r *http.Request) {
+	t.Helper()
+	for _, name := range []string{"Authorization", "Cookie", "Referer"} {
+		if values := r.Header.Values(name); len(values) != 0 {
+			t.Errorf("credential-free request %s contained %s: %q", r.URL.Path, name, values)
+		}
+	}
+}
 
 func newDualServerTestClient(t *testing.T, canvasSrv, storageSrv *httptest.Server) *Client {
 	t.Helper()
@@ -38,23 +70,40 @@ func newDualServerTestClient(t *testing.T, canvasSrv, storageSrv *httptest.Serve
 	if err != nil {
 		t.Fatalf("NewTokenSource: %v", err)
 	}
-	var storageHC *http.Client
-	if storageSrv != nil {
-		storageHC = &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if "https://"+req.URL.Host == storageSrv.URL {
-					return storageSrv.Client().Transport.RoundTrip(req)
-				}
-				if "https://"+req.URL.Host == canvasSrv.URL {
-					return canvasSrv.Client().Transport.RoundTrip(req)
-				}
-				return http.DefaultTransport.RoundTrip(req)
-			}),
+	canvasTransport := canvasSrv.Client().Transport.(*http.Transport).Clone()
+	t.Cleanup(canvasTransport.CloseIdleConnections)
+	var dialer net.Dialer
+	canvasTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch "https://" + addr {
+		case canvasSrv.URL:
+		case storageSrv.URL:
+			t.Errorf("Canvas transport dialed storage %s", addr)
+		default:
+			return nil, errors.New("unexpected Canvas test request origin")
 		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	// TLS servers have distinct origins on one host, so cookies can cross their ports.
+	canvasHC := &http.Client{
+		Jar:       newFileTestCookieJar(t, canvasSrv.URL, &http.Cookie{Name: "canvas_session", Value: "canvas-cookie", Path: "/", Secure: true}),
+		Transport: canvasTransport,
+	}
+	storageHC := &http.Client{
+		Jar: newFileTestCookieJar(t, storageSrv.URL, &http.Cookie{Name: "storage_session", Value: "storage-cookie", Path: "/", Secure: true}),
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Scheme + "://" + req.URL.Host {
+			case storageSrv.URL:
+				return storageSrv.Client().Transport.RoundTrip(req)
+			case canvasSrv.URL:
+				return canvasSrv.Client().Transport.RoundTrip(req)
+			default:
+				return nil, errors.New("unexpected storage test request origin")
+			}
+		}),
 	}
 	c, err := NewClient(ClientConfig{
 		TokenSource:         ts,
-		HTTPClient:          canvasSrv.Client(),
+		HTTPClient:          canvasHC,
 		StorageHTTPClient:   storageHC,
 		AllowPrivateStorage: true,
 	})
@@ -68,13 +117,11 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 	t.Parallel()
 
 	var canvasSrv *httptest.Server
-	var storageGotAuth, storageGotCookie, storageGotReferer string
-	var bounceGotAuth string
+	var metadataHits, redirectHits, storageHits atomic.Int32
 
 	storageSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		storageGotAuth = r.Header.Get("Authorization")
-		storageGotCookie = r.Header.Get("Cookie")
-		storageGotReferer = r.Header.Get("Referer")
+		storageHits.Add(1)
+		checkFileTestStorageHeaders(t, r)
 		switch r.URL.Path {
 		case "/signed/handout.html":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -106,6 +153,8 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 				http.Error(w, `{}`, http.StatusUnauthorized)
 				return
 			}
+			checkFileTestCanvasCookie(t, r)
+			metadataHits.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":           55,
 				"display_name": "handout.html",
@@ -133,15 +182,21 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 				"size": 2,
 				"url":  storageSrv.URL + "/signed/chunked",
 			})
-		case "/files/55/download":
+		case "/files/55/download", "/files/59/download":
 			if r.Header.Get("Authorization") != "Bearer canvas-bearer-secret" {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="canvas-lms"`)
 				http.Error(w, `{}`, http.StatusUnauthorized)
 				return
 			}
+			checkFileTestCanvasCookie(t, r)
+			if r.URL.Path == "/files/59/download" {
+				http.Redirect(w, r, storageSrv.URL+"/signed/bounce-back", http.StatusFound)
+				return
+			}
+			redirectHits.Add(1)
 			http.Redirect(w, r, storageSrv.URL+"/signed/handout.html?sig=SECRET_SIG", http.StatusFound)
 		case "/api/v1/bounce-target":
-			bounceGotAuth = r.Header.Get("Authorization")
+			checkFileTestStorageHeaders(t, r)
 			_, _ = w.Write([]byte("ok"))
 		case "/files/99/download":
 			http.Redirect(w, r, "https://sso.example.edu/login/saml", http.StatusFound)
@@ -161,9 +216,6 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 	}
 	if meta.FileID != 55 || meta.Filename != "handout.html" || buf.String() != "<html><body>Syllabus</body></html>" {
 		t.Fatalf("unexpected download: meta=%+v body=%q", meta, buf.String())
-	}
-	if storageGotAuth != "" || storageGotCookie != "" || storageGotReferer != "" {
-		t.Fatalf("storage received credentials: auth=%q cookie=%q referer=%q", storageGotAuth, storageGotCookie, storageGotReferer)
 	}
 
 	// 2) 206 Partial Content MUST be rejected.
@@ -196,13 +248,12 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 		})
 	}
 
-	// 4) External storage bouncing back to Canvas origin MUST NOT re-attach Bearer token.
-	buf.Reset()
-	if _, err := client.DownloadURL(context.Background(), storageSrv.URL+"/signed/bounce-back", &buf); err != nil {
-		t.Fatalf("bounce download: %v", err)
-	}
-	if bounceGotAuth != "" {
-		t.Fatalf("one-way credential boundary violated: bounce target got auth=%q", bounceGotAuth)
+	// 4) Both Canvas-origin and storage-origin downloads can bounce back without credentials.
+	for _, startURL := range []string{canvasSrv.URL + "/files/59/download", storageSrv.URL + "/signed/bounce-back"} {
+		buf.Reset()
+		if _, err := client.DownloadURL(context.Background(), startURL, &buf); err != nil || buf.String() != "ok" {
+			t.Fatalf("bounce download: body=%q err=%v", buf.String(), err)
+		}
 	}
 
 	// 5) HTTPS -> HTTP downgrade rejected and signed URL not leaked.
@@ -219,99 +270,78 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 		t.Fatalf("expected ErrReauthRequired on login redirect, got %v", err)
 	}
 
-	// 7) Default client (AllowPrivateStorage=false) blocks loopback/private storage SSRF
-	// AND never inherits an OAuth-injecting Canvas transport!
-	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
-	ts, _ := NewTokenSource(TokenSourceConfig{
-		Store: NewMemoryStore(Session{BaseURL: canvasSrv.URL, ClientID: "cid", Token: Token{AccessToken: "tok", Expiry: now.Add(time.Hour)}}),
-		Now:   func() time.Time { return now },
-	})
-	var oauthInjectedOnStorage atomic.Bool
-	oauthWrappingCanvasClient := &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if "https://"+req.URL.Host == storageSrv.URL {
-				oauthInjectedOnStorage.Store(true)
-			}
-			return canvasSrv.Client().Transport.RoundTrip(req)
-		}),
-	}
-	strictClient, err := NewClient(ClientConfig{
-		TokenSource: ts,
-		HTTPClient:  oauthWrappingCanvasClient,
-	})
+	// 7) Strict defaults block loopback storage after following the authenticated Canvas hops.
+	strictConfig := ClientConfig{TokenSource: client.tokens, HTTPClient: client.httpClient}
+	strictClient, err := NewClient(strictConfig)
 	if err != nil {
 		t.Fatalf("strict NewClient: %v", err)
 	}
-	buf.Reset()
-	if _, err := strictClient.DownloadFile(context.Background(), 55, &buf); err == nil {
-		t.Fatal("expected strict client to block private/loopback storage redirect")
+	checkPrivateBlocked := func(t *testing.T, c *Client) {
+		t.Helper()
+		metadataBefore, redirectBefore, storageBefore := metadataHits.Load(), redirectHits.Load(), storageHits.Load()
+		var dst bytes.Buffer
+		_, err := c.DownloadFile(context.Background(), 55, &dst)
+		if err == nil || err.Error() != "canvasauth: non-public storage destination rejected" {
+			t.Errorf("private download error = %v, want non-public storage destination rejection", err)
+		}
+		if metadataHits.Load() != metadataBefore+1 || redirectHits.Load() != redirectBefore+1 {
+			t.Error("private download did not reach both authenticated Canvas hops")
+		}
+		if storageHits.Load() != storageBefore || dst.Len() != 0 {
+			t.Error("private download reached storage or wrote bytes")
+		}
 	}
-	if oauthInjectedOnStorage.Load() {
-		t.Fatal("storage client inherited Canvas HTTPClient transport!")
-	}
+	t.Run("strict default storage client", func(t *testing.T) { checkPrivateBlocked(t, strictClient) })
 
 	// 8) Opaque custom StorageHTTPClient.Transport rejected when AllowPrivateStorage=false;
 	// supplied *http.Transport has env Proxy cleared and dial guard enforced.
-	if _, err := NewClient(ClientConfig{
-		TokenSource:       ts,
-		HTTPClient:        canvasSrv.Client(),
-		StorageHTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) { return nil, nil })},
-	}); err == nil {
+	strictConfig.StorageHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) { return nil, nil })}
+	if _, err := NewClient(strictConfig); err == nil {
 		t.Fatal("expected opaque custom StorageHTTPClient.Transport to be rejected when AllowPrivateStorage=false")
 	}
-	suppliedHC := &http.Client{Transport: storageSrv.Client().Transport.(*http.Transport).Clone()}
-	hardenedSupplied, err := NewClient(ClientConfig{
-		TokenSource:       ts,
-		HTTPClient:        canvasSrv.Client(),
-		StorageHTTPClient: suppliedHC,
-	})
+	strictConfig.StorageHTTPClient = &http.Client{Transport: storageSrv.Client().Transport.(*http.Transport).Clone()}
+	hardenedSupplied, err := NewClient(strictConfig)
 	if err != nil {
 		t.Fatalf("hardened supplied NewClient: %v", err)
 	}
 	if tr, ok := hardenedSupplied.storageClient.Transport.(*http.Transport); !ok || tr.Proxy != nil || tr.DialTLSContext != nil || tr.DialTLS != nil {
 		t.Fatal("expected supplied storage transport Proxy and DialTLS hooks to be cleared")
 	}
-	customDialTLS := &http.Client{Transport: &http.Transport{
+	strictConfig.StorageHTTPClient = &http.Client{Transport: &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) { return nil, errors.New("custom") },
 	}}
-	if _, err := NewClient(ClientConfig{
-		TokenSource:       ts,
-		HTTPClient:        canvasSrv.Client(),
-		StorageHTTPClient: customDialTLS,
-	}); err == nil {
+	if _, err := NewClient(strictConfig); err == nil {
 		t.Fatal("expected custom DialTLSContext on StorageHTTPClient to be rejected when AllowPrivateStorage=false")
 	}
-	customNextProto := &http.Client{Transport: &http.Transport{
+	strictConfig.StorageHTTPClient = &http.Client{Transport: &http.Transport{
 		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{
 			"h2": func(string, *tls.Conn) http.RoundTripper { return nil },
 		},
 	}}
-	if _, err := NewClient(ClientConfig{
-		TokenSource:       ts,
-		HTTPClient:        canvasSrv.Client(),
-		StorageHTTPClient: customNextProto,
-	}); err == nil {
+	if _, err := NewClient(strictConfig); err == nil {
 		t.Fatal("expected custom TLSNextProto on StorageHTTPClient to be rejected when AllowPrivateStorage=false")
 	}
-	buf.Reset()
-	if _, err := hardenedSupplied.DownloadFile(context.Background(), 55, &buf); err == nil {
-		t.Fatal("expected hardened supplied StorageHTTPClient to reject loopback storage")
-	}
+	t.Run("strict supplied storage client", func(t *testing.T) { checkPrivateBlocked(t, hardenedSupplied) })
 }
 
 func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testing.T) {
 	t.Parallel()
 
 	var canvasSrv *httptest.Server
-	var storageAuth string
 	var receivedFieldOrder []string
 	var receivedFileName string
 	var receivedFileBytes []byte
 	var receivedContentLength int64
 	var confirmAttempts, arbRouteHits atomic.Int32
+	var foreignRedirects, foreignConfirmHits atomic.Int32
 
 	storageSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		storageAuth = r.Header.Get("Authorization")
+		checkFileTestStorageHeaders(t, r)
+		if r.URL.Path == "/api/v1/files/777/create_success" {
+			foreignConfirmHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 777, "display_name": "foreign.txt"})
+			return
+		}
 		receivedContentLength = r.ContentLength
 
 		if r.URL.Path == "/upload-early-201" {
@@ -366,7 +396,8 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 			w.Header().Set("Location", canvasSrv.URL+"/api/v1/files/889")
 			w.WriteHeader(http.StatusCreated)
 		case "/upload-evil-confirm":
-			http.Redirect(w, r, "https://attacker.example/steal-token", http.StatusFound)
+			foreignRedirects.Add(1)
+			http.Redirect(w, r, "/api/v1/files/777/create_success", http.StatusFound)
 		default:
 			http.NotFound(w, r)
 		}
@@ -378,6 +409,7 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 			http.Error(w, `{}`, http.StatusUnauthorized)
 			return
 		}
+		checkFileTestCanvasCookie(t, r)
 		switch r.URL.Path {
 		case "/api/v1/courses/10/files":
 			_, _ = w.Write([]byte(`{"upload_url":"` + storageSrv.URL + `/upload-302","file_param":"file","upload_params":{"z_first":"1","a_second":"2","key":"k3"}}`))
@@ -437,9 +469,6 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 	if f.ID != 777 || receivedFileName != `hw"1.pdf` {
 		t.Fatalf("unexpected confirmed file or escaped filename: f=%+v gotName=%q", f, receivedFileName)
 	}
-	if storageAuth != "" {
-		t.Fatalf("storage upload leaked Authorization=%q", storageAuth)
-	}
 	if receivedContentLength <= 0 {
 		t.Fatalf("expected explicit positive Content-Length, got %d", receivedContentLength)
 	}
@@ -481,8 +510,11 @@ func TestThreeStepUploadOrderEscapingEarly201ZeroReadAndNoConfirmReplay(t *testi
 		Name:     "x.txt",
 		Size:     1,
 		Body:     strings.NewReader("x"),
-	}); err == nil {
-		t.Fatal("expected cross-origin confirm Location rejection")
+	}); err == nil || err.Error() != "canvasauth: cross-origin upload confirmation Location rejected" {
+		t.Errorf("foreign confirmation error = %v, want cross-origin rejection", err)
+	}
+	if foreignRedirects.Load() != 1 || foreignConfirmHits.Load() != 0 {
+		t.Errorf("foreign confirmation: storage redirects = %d, confirmation hits = %d, want 1 and 0", foreignRedirects.Load(), foreignConfirmHits.Load())
 	}
 	arbPath, _ := CourseFilesUploadPath(14)
 	if _, err := client.Upload(context.Background(), UploadRequest{

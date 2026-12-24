@@ -76,9 +76,13 @@ func TestClientWhilePrefixFixedErrorsAndTypedReads(t *testing.T) {
 
 	client := newTestClientForServer(t, srv, Session{})
 
-	u, err := client.WhoAmI(context.Background())
+	var u struct {
+		ID   int64
+		Name string
+	}
+	err := client.GetJSON(context.Background(), "/api/v1/users/self", nil, &u)
 	if err != nil {
-		t.Fatalf("WhoAmI: %v", err)
+		t.Fatalf("users/self: %v", err)
 	}
 	if u.ID != 7 || u.Name != "Ada" {
 		t.Fatalf("unexpected user: %+v", u)
@@ -90,18 +94,16 @@ func TestClientWhilePrefixFixedErrorsAndTypedReads(t *testing.T) {
 		t.Fatal("expected error for typed-nil *json.RawMessage")
 	}
 
-	sub, err := client.GetSubmission(context.Background(), 101, 202, "")
+	var sub Submission
+	err = client.GetJSON(context.Background(), "/api/v1/courses/101/assignments/202/submissions/self", nil, &sub)
 	if err != nil || sub.ID != 9 {
-		t.Fatalf("GetSubmission: %+v, %v", sub, err)
+		t.Fatalf("submissions/self: %+v, %v", sub, err)
 	}
 
-	// Path traversal segments in GetPage and GetSubmission must be rejected before request.
-	for _, bad := range []string{"..", ".", "%2e%2e", "a/b", "a%2fb"} {
-		if _, err := client.GetPage(context.Background(), 101, bad); err == nil {
-			t.Fatalf("GetPage accepted unsafe segment %q", bad)
-		}
-		if _, err := client.GetSubmission(context.Background(), 101, 202, bad); err == nil {
-			t.Fatalf("GetSubmission accepted unsafe userID %q", bad)
+	// Validate individual user IDs and page slugs before inserting them into a path.
+	for _, bad := range []string{"", "..", ".", "%2e%2e", "a/b", "a%2fb", `a\b`, "a%5Cb", "%xx"} {
+		if err := validatePathSegment(bad, "segment"); err == nil {
+			t.Fatalf("accepted unsafe path segment %q", bad)
 		}
 	}
 
@@ -170,7 +172,8 @@ func TestClientRetry401OnlyOnBodylessGETAndRejectsTenantSwap(t *testing.T) {
 
 	// Bodyless GET 401 retries ONCE after refreshing token.
 	clientGet := newTestClientForServer(t, srv, Session{Token: Token{AccessToken: "tok-stale", RefreshToken: "ref"}})
-	u, err := clientGet.WhoAmI(context.Background())
+	var u struct{ Name string }
+	err := clientGet.GetJSON(context.Background(), "/api/v1/users/self", nil, &u)
 	if err != nil || u.Name != "Refreshed" {
 		t.Fatalf("GET 401 retry failed: %+v, %v", u, err)
 	}
@@ -201,7 +204,7 @@ func TestClientRetry401OnlyOnBodylessGETAndRejectsTenantSwap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if _, err := swapClient.WhoAmI(context.Background()); err == nil {
+	if err := swapClient.GetJSON(context.Background(), "/api/v1/users/self", nil, &u); err == nil {
 		t.Fatal("expected error when refresh snapshot origin swapped to tenant B")
 	}
 	if tenantAHits.Load() != 1 {
@@ -218,7 +221,7 @@ func TestClientRejectsLoginRedirectAndUnsafePaths(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestClientForServer(t, srv, Session{})
-	_, err := client.WhoAmI(context.Background())
+	err := client.GetJSON(context.Background(), "/api/v1/users/self", nil, nil)
 	if !errors.Is(err, ErrReauthRequired) {
 		t.Fatalf("expected ErrReauthRequired on login redirect, got %v", err)
 	}
@@ -317,9 +320,13 @@ func TestPaginationGuardsNilRequestCanonicalCyclesLimitsAndRFC8288(t *testing.T)
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	courses, err := client.ListCourses(context.Background(), CoursesOptions{})
+	type Course struct {
+		ID      int64
+		StartAt *time.Time `json:"start_at"`
+	}
+	courses, err := Paginate[Course](context.Background(), client, "/api/v1/courses", nil)
 	if err != nil {
-		t.Fatalf("ListCourses: %v", err)
+		t.Fatalf("Paginate: %v", err)
 	}
 	if len(courses) != 3 || courses[2].ID != 3 {
 		t.Fatalf("unexpected courses: %+v", courses)
