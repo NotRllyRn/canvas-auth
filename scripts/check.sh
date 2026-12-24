@@ -9,4 +9,5 @@ if [[ -n $unformatted ]]; then
 fi
 go vet ./...
 (cd examples/consumer && GOWORK=off go vet ./...)
-npx --yes @biomejs/biome@2.6.11 ci AGENTS.md README.md docs .github/workflows
+npm ci --prefix scripts/biome --ignore-scripts --no-audit --no-fund --prefer-offline
+scripts/biome/node_modules/.bin/biome ci AGENTS.md README.md docs .github/workflows

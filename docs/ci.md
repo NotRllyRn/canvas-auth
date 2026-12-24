@@ -122,18 +122,18 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: v0.1.0
+      SHA256: 11e683e804c7886b35680532580fe3986ed9334f162f649a814a8dcc27e7e088
     steps:
-      - name: Download the pinned CLI and checksum list
+      - name: Download the pinned CLI
         env:
           GH_TOKEN: ${{ secrets.CANVAS_AUTH_RELEASE_TOKEN }}
         run: |
           gh release download "$VERSION" --repo NotRllyRn/canvas-auth \
-            --pattern "canvas-auth-$VERSION-linux-amd64" --pattern SHA256SUMS
+            --pattern "canvas-auth-$VERSION-linux-amd64"
       - name: Verify and install
         run: |
           asset="canvas-auth-$VERSION-linux-amd64"
-          checksum=$(sha256sum "$asset")
-          grep -Fxq "$checksum" SHA256SUMS
+          printf '%s  %s\n' "$SHA256" "$asset" | sha256sum --check -
           install -m 755 "$asset" "$RUNNER_TEMP/canvas-auth"
           test "$("$RUNNER_TEMP/canvas-auth" --version)" = "$VERSION"
       - name: Fetch courses
@@ -142,7 +142,7 @@ jobs:
         run: '"$RUNNER_TEMP/canvas-auth" api GET /api/v1/courses --all > "$RUNNER_TEMP/courses.jsonl"'
 ```
 
-The checksum checks for corruption. Anyone who can replace both release assets can also change the checksum. For stronger protection, compare against a SHA-256 digest pinned separately in the consuming repository. Keep the resulting JSON Lines file private.
+Pin the digest in your consuming repo. When updating the version or platform, independently verify the binary against a trusted build and update both values together. Downloading the checksum alongside the binary would let someone replace both. Keep the resulting JSON Lines file private.
 
 ## Before scheduling a job
 

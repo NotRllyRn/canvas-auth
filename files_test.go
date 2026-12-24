@@ -85,6 +85,9 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 		case "/signed/short200":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("abc")) // metadata expects 10 bytes
+		case "/signed/chunked":
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("abc"))
 		case "/signed/bounce-back":
 			http.Redirect(w, r, canvasSrv.URL+"/api/v1/bounce-target", http.StatusFound)
 		case "/signed/downgrade":
@@ -123,6 +126,12 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 				"display_name": "empty.bin",
 				"size":         0,
 				"url":          storageSrv.URL + "/signed/short200",
+			})
+		case "/api/v1/files/58":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   58,
+				"size": 2,
+				"url":  storageSrv.URL + "/signed/chunked",
 			})
 		case "/files/55/download":
 			if r.Header.Get("Authorization") != "Bearer canvas-bearer-secret" {
@@ -163,14 +172,28 @@ func TestDownloadIsolationPartial206SizeCheckSSRFAndBounceProtection(t *testing.
 		t.Fatal("expected 206 Partial Content to be rejected")
 	}
 
-	// 3) 200 OK shorter than Canvas file metadata Size MUST be rejected; explicit size=0 rejects nonempty body.
+	// 3) Reject downloads that differ from the metadata size.
 	buf.Reset()
 	if _, err := client.DownloadFile(context.Background(), 56, &buf); err == nil {
 		t.Fatal("expected incomplete download vs metadata size to fail")
 	}
-	buf.Reset()
-	if _, err := client.DownloadFile(context.Background(), 57, &buf); err == nil {
-		t.Fatal("expected nonempty body for explicit zero-byte file metadata to fail")
+	for _, tc := range []struct {
+		name string
+		id   int64
+		size int
+	}{
+		{"explicit zero size", 57, 0},
+		{"chunked overrun", 58, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst bytes.Buffer
+			if _, err := client.DownloadFile(context.Background(), tc.id, &dst); err == nil {
+				t.Error("expected oversized download to fail")
+			}
+			if dst.Len() > tc.size {
+				t.Errorf("writer received %d bytes, expected at most %d", dst.Len(), tc.size)
+			}
+		})
 	}
 
 	// 4) External storage bouncing back to Canvas origin MUST NOT re-attach Bearer token.
