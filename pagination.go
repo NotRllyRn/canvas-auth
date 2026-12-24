@@ -30,8 +30,8 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 			q.Set("per_page", formatInt64(int64(c.perPage)))
 		}
 
-		snap, err := c.acquireSnapshot(ctx)
-		if err != nil {
+		var snap AuthSnapshot
+		if err := c.updateSnapshot(ctx, &snap); err != nil {
 			yield(nil, err)
 			return
 		}
@@ -63,23 +63,16 @@ func (c *Client) Pages(ctx context.Context, path string, query url.Values) iter.
 			}
 			visited[visitKey] = struct{}{}
 
-			// Refresh token snapshot on subsequent pages so long-running paginations don't
-			// expire mid-stream, while requiring the exact same tenant origin.
+			// Allow rotation, but never mix accounts in a single result.
 			if pageNum > 0 {
-				freshSnap, snapErr := c.acquireSnapshot(ctx)
-				if snapErr != nil {
-					yield(nil, snapErr)
+				if err := c.updateSnapshot(ctx, &snap); err != nil {
+					yield(nil, err)
 					return
 				}
-				if freshSnap.BaseURL != snap.BaseURL {
-					yield(nil, errors.New("canvasauth: session origin changed during pagination"))
-					return
-				}
-				snap = freshSnap
 			}
 
 			// Always report caller's initialPath in errors (never untrusted server Link paths).
-			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, initialPath, snap, "", nil, false)
+			resp, err := c.doCanvasURL(ctx, http.MethodGet, nextURL, initialPath, &snap, "", nil, false)
 			if err != nil {
 				yield(nil, err)
 				return

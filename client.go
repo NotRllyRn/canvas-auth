@@ -23,8 +23,10 @@ const (
 
 // ClientConfig configures NewClient.
 type ClientConfig struct {
-	TokenSource         SnapshotTokenSource
-	BaseURL             string       // optional pinned origin; when set, session origin must match
+	TokenSource SnapshotTokenSource
+	// BaseURL pins API requests and built-in token refreshes to one origin.
+	// Custom token sources must enforce their own credential routing.
+	BaseURL             string
 	HTTPClient          *http.Client // used only for Canvas origin requests
 	StorageHTTPClient   *http.Client // optional separate credential-free client for external storage (S3/CDN)
 	UserAgent           string
@@ -142,24 +144,62 @@ func (c *Client) String() string {
 // GoString redacts internal client fields for %#v formatting.
 func (c *Client) GoString() string { return c.String() }
 
-// acquireSnapshot atomically obtains (BaseURL, AccessToken) from TokenSource and validates pinnedBaseURL.
-func (c *Client) acquireSnapshot(ctx context.Context) (AuthSnapshot, error) {
-	snap, err := c.tokens.Snapshot(ctx)
+// continueSession preserves a known user across snapshots that omit the ID.
+// A matching grant allows learning an ID or rotating credentials. Unchanged
+// access-only credentials can span pages, but cannot prove a 401 refresh.
+func (next *AuthSnapshot) continueSession(prev AuthSnapshot, allowUnchangedToken bool) bool {
+	if prev.BaseURL != next.BaseURL || prev.ClientID != next.ClientID || next.UserID < 0 {
+		return false
+	}
+	if prev.UserID != 0 && next.UserID != 0 {
+		if next.GrantID == "" {
+			next.GrantID = prev.GrantID
+		}
+		return prev.UserID == next.UserID
+	}
+	if prev.GrantID != "" && prev.GrantID == next.GrantID {
+		if next.UserID == 0 {
+			next.UserID = prev.UserID
+		}
+		return true
+	}
+	return allowUnchangedToken && prev.UserID == next.UserID && prev.GrantID == next.GrantID &&
+		prev.AccessToken != "" && prev.AccessToken == next.AccessToken
+}
+
+// updateSnapshot maintains one identity per operation, including any user ID
+// learned during a refresh. A zero snapshot starts a new operation.
+func (c *Client) updateSnapshot(ctx context.Context, previous *AuthSnapshot) error {
+	pin := c.pinnedBaseURL
+	if previous.BaseURL != "" {
+		pin = previous.BaseURL
+	}
+	var snap AuthSnapshot
+	var err error
+	if ts, ok := c.tokens.(*RefreshingTokenSource); ok {
+		snap, err = ts.snapshot(ctx, pin)
+	} else {
+		snap, err = c.tokens.Snapshot(ctx)
+	}
 	if err != nil {
-		return AuthSnapshot{}, err
+		return err
 	}
 	norm, err := normalizeOrigin(snap.BaseURL, c.allowInsecure)
 	if err != nil {
-		return AuthSnapshot{}, fmt.Errorf("canvasauth: invalid session base URL: %w", err)
+		return fmt.Errorf("canvasauth: invalid session base URL: %w", err)
 	}
 	snap.BaseURL = norm
 	if c.pinnedBaseURL != "" && snap.BaseURL != c.pinnedBaseURL {
-		return AuthSnapshot{}, errors.New("canvasauth: session origin does not match client BaseURL")
+		return errOriginMismatch
+	}
+	if snap.UserID < 0 || (previous.BaseURL != "" && !snap.continueSession(*previous, true)) {
+		return errors.New("canvasauth: session origin or account changed mid-operation")
 	}
 	if snap.AccessToken == "" {
-		return AuthSnapshot{}, ErrNotLoggedIn
+		return ErrNotLoggedIn
 	}
-	return snap, nil
+	*previous = snap
+	return nil
 }
 
 // DoRaw executes an authenticated request against an origin-relative Canvas path.
@@ -175,8 +215,8 @@ func (c *Client) DoRaw(ctx context.Context, method, path string, query url.Value
 		method = http.MethodGet
 	}
 
-	snap, err := c.acquireSnapshot(ctx)
-	if err != nil {
+	var snap AuthSnapshot
+	if err := c.updateSnapshot(ctx, &snap); err != nil {
 		return nil, err
 	}
 	fullURL, cleanPath, err := buildAPIURL(snap.BaseURL, path, query)
@@ -184,7 +224,7 @@ func (c *Client) DoRaw(ctx context.Context, method, path string, query url.Value
 		return nil, err
 	}
 
-	return c.doCanvasURL(ctx, method, fullURL, cleanPath, snap, contentType, body, false)
+	return c.doCanvasURL(ctx, method, fullURL, cleanPath, &snap, contentType, body, false)
 }
 
 func (c *Client) doCanvasURL(
@@ -192,7 +232,7 @@ func (c *Client) doCanvasURL(
 	method string,
 	fullURL string,
 	cleanPath string,
-	snap AuthSnapshot,
+	snap *AuthSnapshot,
 	contentType string,
 	body io.Reader,
 	returnNon2xx bool,
@@ -211,7 +251,7 @@ func (c *Client) doCanvasURL(
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.sendCanvas(req, &snap)
+	resp, err := c.sendCanvas(req, snap)
 	if err != nil {
 		return nil, fmt.Errorf("canvasauth: %s %s: %w", method, cleanPath, err)
 	}
@@ -265,12 +305,17 @@ func (c *Client) sendCanvas(req *http.Request, snap *AuthSnapshot) (*http.Respon
 		canRetry = false
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiagnosticBodyBytes))
 		_ = resp.Body.Close()
-		next, err := c.tokens.RefreshSnapshotAfter401(req.Context(), snap.AccessToken)
+		var next AuthSnapshot
+		if ts, ok := c.tokens.(*RefreshingTokenSource); ok {
+			next, err = ts.refreshAfter401(req.Context(), snap.AccessToken, snap.BaseURL)
+		} else {
+			next, err = c.tokens.RefreshSnapshotAfter401(req.Context(), snap.AccessToken)
+		}
 		if err != nil {
 			return nil, err
 		}
 		next.BaseURL, err = normalizeOrigin(next.BaseURL, c.allowInsecure)
-		if err != nil || !sameAccountOrigin(*snap, next) {
+		if err != nil || !next.continueSession(*snap, false) {
 			return nil, errors.New("canvasauth: session origin or account changed during token refresh")
 		}
 		if next.AccessToken == "" {
